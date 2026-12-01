@@ -1231,6 +1231,10 @@ function dedupeBottlesByName(items) {
 
 // ─── Claude API ───────────────────────────────────────────────────────────────
 
+// S34: refined cards (batch Refine) get no whiteboard node, so there's
+// nowhere to keep Tried or notes. Shown on the card instead of dropping input.
+const REFINED_NO_NODE_REASON = 'Refined suggestions aren’t kept on the whiteboard, so Tried and notes can’t be saved here. On Deck still works.'
+
 function stripInternalFields(obj) {
   if (!obj || typeof obj !== 'object') return obj
   const out = {}
@@ -6021,6 +6025,9 @@ function RecipeCard({
   whiteboardId = null,
   recipeListNodeId = null,
   recipeNodeIds = null,
+  // S34: set when this card can't hold Tried/notes (a refined card has no
+  // whiteboard node). The controls stay visible, disabled, with this reason.
+  notesUnavailableReason = null,
   // S32: the results list's identity for this card (see newCardKey) —
   // recipeNodeIds is keyed by it, never by recipe_name.
   cardKey = null,
@@ -6263,6 +6270,7 @@ function RecipeCard({
   // write actually landed. Now awaited, with the optimistic flip rolled back
   // and a real error shown if it didn't.
   const handleToggleTried = async () => {
+    if (notesUnavailableReason) return
     const next = !tried
     const triedAt = next ? new Date().toISOString() : null
     setTried(next)
@@ -6286,6 +6294,7 @@ function RecipeCard({
   // because the save failed would be worse than the bug this is fixing — so
   // a failure here surfaces an error instead of reverting `notes`.
   const handleNotesSave = async (value) => {
+    if (notesUnavailableReason) return
     savedNotesRef.current = value
     setNotesError(null)
     if (onNotesSave) {
@@ -6550,10 +6559,12 @@ function RecipeCard({
           value={notes}
           onChange={e => setNotes(e.target.value)}
           onBlur={e => handleNotesSave(e.target.value)}
-          placeholder="Add your tasting notes…"
+          placeholder={notesUnavailableReason ? 'Notes unavailable on this card' : 'Add your tasting notes…'}
+          disabled={!!notesUnavailableReason}
           rows={2}
-          style={{ width: '100%', background: C.bg, border: `1px solid ${C.border}`, borderRadius: 6, color: C.text, fontSize: 13, padding: '8px 10px', resize: 'vertical', outline: 'none', boxSizing: 'border-box' }}
+          style={{ width: '100%', background: C.bg, border: `1px solid ${C.border}`, borderRadius: 6, color: C.text, fontSize: 13, padding: '8px 10px', resize: 'vertical', outline: 'none', boxSizing: 'border-box', opacity: notesUnavailableReason ? 0.5 : 1, cursor: notesUnavailableReason ? 'not-allowed' : 'text' }}
         />
+        {notesUnavailableReason && <div style={{ fontSize: 12, color: C.textFaint, marginTop: 4 }}>{notesUnavailableReason}</div>}
         {notesError && (
           <div style={{ fontSize: 12, color: C.red, marginTop: 4, display: 'flex', alignItems: 'center', gap: 8 }}>
             {notesError}
@@ -6563,8 +6574,8 @@ function RecipeCard({
       </div>
 
       <div style={{ display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-        <button onClick={handleToggleTried}
-          style={{ background: tried ? C.green + '22' : 'none', border: `1px solid ${tried ? C.green : C.border}`, borderRadius: 20, color: tried ? C.green : C.textMuted, fontSize: 12, fontWeight: tried ? 700 : 400, padding: '4px 12px', cursor: 'pointer', transition: 'all 0.15s' }}>
+        <button onClick={handleToggleTried} disabled={!!notesUnavailableReason} title={notesUnavailableReason || undefined}
+          style={{ background: tried ? C.green + '22' : 'none', border: `1px solid ${tried ? C.green : C.border}`, borderRadius: 20, color: tried ? C.green : C.textMuted, fontSize: 12, fontWeight: tried ? 700 : 400, padding: '4px 12px', cursor: notesUnavailableReason ? 'not-allowed' : 'pointer', opacity: notesUnavailableReason ? 0.5 : 1, transition: 'all 0.15s' }}>
           {tried ? '✓ Tried' : 'Mark Tried'}
         </button>
         {showSaveButtons && (isSaved ? (
@@ -7668,7 +7679,11 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
   // Throws on a real write failure so RecipeCard's own await/catch can roll
   // back its optimistic UI and show the user something actually failed,
   // rather than the previous fire-and-forget `.then()` that swallowed it.
+  const isRefinedCard = (cardKey) => !!(result?.suggestions || []).find(x => x.__cardKey === cardKey)?.__refined
   const handleRecipeNotesSave = async (cardKey, value) => {
+    // S34: the card disables notes on a refined card; this is the backstop,
+    // so nothing is buffered for a node that will never exist.
+    if (isRefinedCard(cardKey)) throw new Error(REFINED_NO_NODE_REASON)
     const nodeId = currentRecipeNodeIds[cardKey]
     if (nodeId && user) {
       const { error } = await supabase.from('exploration_nodes').update({ notes: value }).eq('id', nodeId)
@@ -7683,6 +7698,7 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
   }
 
   const handleRecipeTriedToggle = async (cardKey, next, triedAt) => {
+    if (isRefinedCard(cardKey)) throw new Error(REFINED_NO_NODE_REASON)
     const nodeId = currentRecipeNodeIds[cardKey]
     if (nodeId && user) {
       const { error } = await supabase.from('exploration_nodes').update({ tried: next, tried_at: triedAt }).eq('id', nodeId)
@@ -7727,6 +7743,12 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
     const renamedSuggestion = existing
       ? { ...existing, display_name: newName, name_user_supplied: true }
       : { recipe_name: originalName, __cardKey: cardKey, display_name: newName, name_user_supplied: true }
+    // S34: a refined card has no node and its batch isn't the list node's —
+    // the rename is on-screen only; neither the node nor the list is written.
+    if (existing?.__refined) {
+      setResult(prev => prev ? { ...prev, suggestions: (prev.suggestions || []).map(x => x.__cardKey === cardKey ? renamedSuggestion : x) } : prev)
+      return
+    }
     const nodePayload = { recipe: { ...renamedSuggestion, recipe_name: newName } }
 
     if (nodeId && user) {
@@ -7786,6 +7808,12 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
     const savedSuggestion = existing
       ? { ...existing, to_make_id: newId }
       : { recipe_name: originalName, __cardKey: cardKey, to_make_id: newId }
+    // S34: a refined card is saved to On Deck (the to_make row, already
+    // written) and nowhere else — no recipe node, no list-node sync.
+    if (existing?.__refined) {
+      setResult(prev => prev ? { ...prev, suggestions: (prev.suggestions || []).map(x => x.__cardKey === cardKey ? savedSuggestion : x) } : prev)
+      return
+    }
     const nodePayload = { recipe: savedSuggestion }
 
     if (nodeId && user) {
@@ -8587,9 +8615,14 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
       const previousNames = (result?.suggestions || []).map(s => s.recipe_name)
       const data = await refineExplorations(selected, template, { frozen, lowABV, na }, inventoryText, previousNames, feedback.trim())
       // S32: refined cards get keys of their own, so a refined "Negroni"
-      // no longer inherits the pre-refine Negroni's node id. (Refine still
-      // inserts no nodes for them — logged, out of scope.)
-      setResult(data && Array.isArray(data.suggestions) ? { ...data, suggestions: withCardKeys(data.suggestions) } : data)
+      // no longer inherits the pre-refine Negroni's node id.
+      // S34: refined cards get no whiteboard nodes at all (decided). The
+      // whiteboard keeps the Build's list as it was: before this, a Save or
+      // Rename on a refined card synced the refined set over the ORIGINAL
+      // list node (confirmed live — 7 Aperol entries replaced by 4), the
+      // same shape as 80e1986. __refined makes every node path skip them;
+      // Tried/notes show as unavailable rather than buffering into nothing.
+      setResult(data && Array.isArray(data.suggestions) ? { ...data, suggestions: withCardKeys(data.suggestions).map(s => ({ ...s, __refined: true })) } : data)
       setOriginalsFetched(true) // refine already returns a full revised set; the tier-1/2 split no longer applies
       setMoreIdeasExist(false)
       setMorePublishedExist(false)
@@ -9740,7 +9773,7 @@ Rules:
             <div style={{ marginBottom: 28 }}>
               <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: C.green, marginBottom: 12 }}>Can Make Now ({canMake.length})</div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                {canMake.map((s, i) => { const isAutoExpand = autoExpandRecipeNodeId != null && s.__autoExpandNodeId === autoExpandRecipeNodeId; const nd = isAutoExpand ? autoExpandNodeData : restoreNodeData[s.__cardKey]; const isNew = newBatchKeys.has(s.__cardKey); const anchorHere = isNew && !firstNewAssigned; if (anchorHere) firstNewAssigned = true; return <div key={s.__cardKey ?? i} ref={anchorHere ? firstNewCardRef : null}><RecipeCard suggestion={stripInternalFields(s)} primaryIngredients={selected} onSaveOnDeck={onSaveOnDeck} user={user} whiteboardId={currentWhiteboardId} recipeListNodeId={currentRecipeListNodeId} recipeNodeIds={currentRecipeNodeIds} cardKey={s.__cardKey} onNodeChanged={nodeId => handleCardNodeChanged(s.__cardKey, nodeId)} autoExpand={isAutoExpand} restoreRecipeNodeId={isAutoExpand ? autoExpandRecipeNodeId : null} initialTried={nd?.tried || false} initialNotes={nd?.notes || ''} inventoryText={inventoryText} inventory={inventory} inventoryTags={inventoryTags} template={template} modifiers={{ frozen, lowABV, na }} onDetailFetched={(_name, patch) => handleSuggestionDetailFetched(s.__cardKey, patch)} onNotesSave={value => handleRecipeNotesSave(s.__cardKey, value)} onTriedToggle={(next, triedAt) => handleRecipeTriedToggle(s.__cardKey, next, triedAt)} isNew={isNew} onRename={newName => handleRecipeRename(s.__cardKey, s.recipe_name, newName)} toMake={toMake} onSaved={(_name, id) => handleRecipeSaved(s.__cardKey, s.recipe_name, id)} /></div> })}
+                {canMake.map((s, i) => { const isAutoExpand = autoExpandRecipeNodeId != null && s.__autoExpandNodeId === autoExpandRecipeNodeId; const nd = isAutoExpand ? autoExpandNodeData : restoreNodeData[s.__cardKey]; const isNew = newBatchKeys.has(s.__cardKey); const anchorHere = isNew && !firstNewAssigned; if (anchorHere) firstNewAssigned = true; return <div key={s.__cardKey ?? i} ref={anchorHere ? firstNewCardRef : null}><RecipeCard suggestion={stripInternalFields(s)} primaryIngredients={selected} onSaveOnDeck={onSaveOnDeck} user={user} whiteboardId={s.__refined ? null : currentWhiteboardId} recipeListNodeId={s.__refined ? null : currentRecipeListNodeId} recipeNodeIds={s.__refined ? null : currentRecipeNodeIds} notesUnavailableReason={s.__refined ? REFINED_NO_NODE_REASON : null} cardKey={s.__cardKey} onNodeChanged={nodeId => handleCardNodeChanged(s.__cardKey, nodeId)} autoExpand={isAutoExpand} restoreRecipeNodeId={isAutoExpand ? autoExpandRecipeNodeId : null} initialTried={nd?.tried || false} initialNotes={nd?.notes || ''} inventoryText={inventoryText} inventory={inventory} inventoryTags={inventoryTags} template={template} modifiers={{ frozen, lowABV, na }} onDetailFetched={(_name, patch) => handleSuggestionDetailFetched(s.__cardKey, patch)} onNotesSave={value => handleRecipeNotesSave(s.__cardKey, value)} onTriedToggle={(next, triedAt) => handleRecipeTriedToggle(s.__cardKey, next, triedAt)} isNew={isNew} onRename={newName => handleRecipeRename(s.__cardKey, s.recipe_name, newName)} toMake={toMake} onSaved={(_name, id) => handleRecipeSaved(s.__cardKey, s.recipe_name, id)} /></div> })}
               </div>
             </div>
           )}
@@ -9748,7 +9781,7 @@ Rules:
             <div style={{ marginBottom: 28 }}>
               <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: C.amber, marginBottom: 12 }}>Shopping Required ({worthBuying.length})</div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                {worthBuying.map((s, i) => { const isAutoExpand = autoExpandRecipeNodeId != null && s.__autoExpandNodeId === autoExpandRecipeNodeId; const nd = isAutoExpand ? autoExpandNodeData : restoreNodeData[s.__cardKey]; const isNew = newBatchKeys.has(s.__cardKey); const anchorHere = isNew && !firstNewAssigned; if (anchorHere) firstNewAssigned = true; return <div key={s.__cardKey ?? i} ref={anchorHere ? firstNewCardRef : null}><RecipeCard suggestion={stripInternalFields(s)} primaryIngredients={selected} onSaveOnDeck={onSaveOnDeck} user={user} whiteboardId={currentWhiteboardId} recipeListNodeId={currentRecipeListNodeId} recipeNodeIds={currentRecipeNodeIds} cardKey={s.__cardKey} onNodeChanged={nodeId => handleCardNodeChanged(s.__cardKey, nodeId)} autoExpand={isAutoExpand} restoreRecipeNodeId={isAutoExpand ? autoExpandRecipeNodeId : null} initialTried={nd?.tried || false} initialNotes={nd?.notes || ''} inventoryText={inventoryText} inventory={inventory} inventoryTags={inventoryTags} template={template} modifiers={{ frozen, lowABV, na }} onDetailFetched={(_name, patch) => handleSuggestionDetailFetched(s.__cardKey, patch)} onNotesSave={value => handleRecipeNotesSave(s.__cardKey, value)} onTriedToggle={(next, triedAt) => handleRecipeTriedToggle(s.__cardKey, next, triedAt)} isNew={isNew} onRename={newName => handleRecipeRename(s.__cardKey, s.recipe_name, newName)} toMake={toMake} onSaved={(_name, id) => handleRecipeSaved(s.__cardKey, s.recipe_name, id)} /></div> })}
+                {worthBuying.map((s, i) => { const isAutoExpand = autoExpandRecipeNodeId != null && s.__autoExpandNodeId === autoExpandRecipeNodeId; const nd = isAutoExpand ? autoExpandNodeData : restoreNodeData[s.__cardKey]; const isNew = newBatchKeys.has(s.__cardKey); const anchorHere = isNew && !firstNewAssigned; if (anchorHere) firstNewAssigned = true; return <div key={s.__cardKey ?? i} ref={anchorHere ? firstNewCardRef : null}><RecipeCard suggestion={stripInternalFields(s)} primaryIngredients={selected} onSaveOnDeck={onSaveOnDeck} user={user} whiteboardId={s.__refined ? null : currentWhiteboardId} recipeListNodeId={s.__refined ? null : currentRecipeListNodeId} recipeNodeIds={s.__refined ? null : currentRecipeNodeIds} notesUnavailableReason={s.__refined ? REFINED_NO_NODE_REASON : null} cardKey={s.__cardKey} onNodeChanged={nodeId => handleCardNodeChanged(s.__cardKey, nodeId)} autoExpand={isAutoExpand} restoreRecipeNodeId={isAutoExpand ? autoExpandRecipeNodeId : null} initialTried={nd?.tried || false} initialNotes={nd?.notes || ''} inventoryText={inventoryText} inventory={inventory} inventoryTags={inventoryTags} template={template} modifiers={{ frozen, lowABV, na }} onDetailFetched={(_name, patch) => handleSuggestionDetailFetched(s.__cardKey, patch)} onNotesSave={value => handleRecipeNotesSave(s.__cardKey, value)} onTriedToggle={(next, triedAt) => handleRecipeTriedToggle(s.__cardKey, next, triedAt)} isNew={isNew} onRename={newName => handleRecipeRename(s.__cardKey, s.recipe_name, newName)} toMake={toMake} onSaved={(_name, id) => handleRecipeSaved(s.__cardKey, s.recipe_name, id)} /></div> })}
               </div>
             </div>
           )}
