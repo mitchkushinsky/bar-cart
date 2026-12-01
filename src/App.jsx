@@ -5722,12 +5722,6 @@ function upsertLocalExplorationHistory(entry) {
   return pruned
 }
 
-function removeLocalExplorationHistory(searchKey) {
-  const entries = loadLocalExplorationHistory().filter(e => e.search_key !== searchKey)
-  saveLocalExplorationHistory(entries)
-  return entries
-}
-
 // Session 30: Refine's "What works with these ingredients" panel, lifted out
 // of TweakModal unchanged so the creation walk's proposal box shows the same
 // reference. Controlled (open/onToggle) so TweakModal keeps one open state
@@ -7453,7 +7447,6 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
   const [feedbackBanner, setFeedbackBanner] = useState(false)
   const feedbackBannerRef = useRef(null)
   const stepRef = useRef(step)
-  const [history, setHistory] = useState([])
   const [originalsFetched, setOriginalsFetched] = useState(false)
   const [seeMoreLoading, setSeeMoreLoading] = useState(false)
   const [seeMoreError, setSeeMoreError] = useState(null)
@@ -7923,23 +7916,17 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
   // costs only a slower See More next time.
   useEffect(() => () => { bufferFillGenerationRef.current += 1; resultsSessionRef.current += 1 }, [])
 
+  // S34: explorations_history is write-only now — the Recent Searches list
+  // that read it went in f2e0236, and its restore/remove handlers with it
+  // (deleted S34). Rows are still written on every Build/Refine as the only
+  // trace outside the whiteboard; this just prunes past the 30-day cutoff.
   useEffect(() => {
-    const load = async () => {
-      if (user) {
-        const cutoff = new Date(Date.now() - EXPLORATION_HISTORY_MAX_AGE_MS).toISOString()
-        await supabase.from('explorations_history').delete().eq('user_id', user.id).lt('updated_at', cutoff)
-        const { data } = await supabase
-          .from('explorations_history')
-          .select('search_key,primary_ingredients,template,frozen,na,low_abv,result,updated_at')
-          .eq('user_id', user.id)
-          .order('updated_at', { ascending: false })
-          .limit(20)
-        if (data) setHistory(data)
-      } else {
-        setHistory(loadLocalExplorationHistory())
-      }
+    if (user) {
+      const cutoff = new Date(Date.now() - EXPLORATION_HISTORY_MAX_AGE_MS).toISOString()
+      supabase.from('explorations_history').delete().eq('user_id', user.id).lt('updated_at', cutoff).then()
+    } else {
+      saveLocalExplorationHistory(loadLocalExplorationHistory())
     }
-    load()
   }, [user?.id])
 
   useEffect(() => { stepRef.current = step }, [step])
@@ -8045,43 +8032,9 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
         { user_id: user.id, ...entry },
         { onConflict: 'user_id,search_key' }
       ).then()
+    } else {
+      upsertLocalExplorationHistory(entry)
     }
-    setHistory(prev => {
-      const filtered = prev.filter(e => e.search_key !== entry.search_key)
-      const updated = [entry, ...filtered].sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at)).slice(0, 20)
-      if (!user) saveLocalExplorationHistory(updated)
-      return updated
-    })
-  }
-
-  const handleRemoveHistory = (searchKey) => {
-    if (user) {
-      supabase.from('explorations_history').delete().eq('user_id', user.id).eq('search_key', searchKey).then()
-    }
-    setHistory(prev => {
-      const updated = prev.filter(e => e.search_key !== searchKey)
-      if (!user) saveLocalExplorationHistory(updated)
-      return updated
-    })
-  }
-
-  const restoreFromHistory = (entry) => {
-    setSelected(entry.primary_ingredients)
-    setSelectedLabels(entry.primary_ingredients)
-    setSelectedMeta((entry.primary_ingredients || []).map(() => ({ kind: 'restored', nearMatch: null })))
-    setTemplate(entry.template)
-    setFrozen(entry.frozen)
-    setLowABV(entry.low_abv)
-    setNa(entry.na)
-    setResult(entry.result)
-    setError(null)
-    setFeedback('')
-    setFeedbackError(null)
-    setFeedbackBanner(false)
-    setOriginalsFetched(true)
-    setMoreIdeasExist(false)
-    setMorePublishedExist(false)
-    goToStep('results')
   }
 
   // Navigation helpers — use these instead of bare setStep so all transitions go through the stack.
