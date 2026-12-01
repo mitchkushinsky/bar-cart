@@ -1235,6 +1235,23 @@ function dedupeBottlesByName(items) {
 // nowhere to keep Tried or notes. Shown on the card instead of dropping input.
 const REFINED_NO_NODE_REASON = 'Refined suggestions aren’t kept on the whiteboard, so Tried and notes can’t be saved here. On Deck still works.'
 
+// S34: state whose latest value is readable synchronously through a ref.
+// Writers that fire after an await (Save after the detail fetch, See More
+// after its model call) read the CURRENT value here instead of the one their
+// closure captured at click/start time — the stale capture that dropped See
+// More cards from the list node, and stored a skeleton as the saved recipe.
+// Functional updates compute from the ref, so it never lags a render.
+function useSyncedState(initial) {
+  const [value, setValue] = useState(initial)
+  const ref = useRef(value)
+  const set = useCallback(next => {
+    const v = typeof next === 'function' ? next(ref.current) : next
+    ref.current = v
+    setValue(v)
+  }, [])
+  return [value, set, ref]
+}
+
 function stripInternalFields(obj) {
   if (!obj || typeof obj !== 'object') return obj
   const out = {}
@@ -6231,7 +6248,7 @@ function RecipeCard({
       // recipe_list), so a later remount (navigate to Saved, back via In
       // Progress — the exact sequence that triggered the original bug) still
       // knows this card is saved without ever comparing names.
-      onSaved?.(suggestion.recipe_name, newId ?? null)
+      onSaved?.(suggestion.recipe_name, newId ?? null, full)
     } catch (err) {
       setSaveError(err?.message || 'Could not save to On Deck.')
     } finally {
@@ -7439,7 +7456,7 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
   // Leaving Create entirely (another bottom tab) unmounts this screen; don't
   // leave a guidance stream running for it.
   useEffect(() => () => guidanceAbortRef.current?.abort(), [])
-  const [result, setResult] = useState(null)
+  const [result, setResult, resultRef] = useSyncedState(null)
   const [error, setError] = useState(null)
   const [feedback, setFeedback] = useState('')
   const [isFeedbackLoading, setIsFeedbackLoading] = useState(false)
@@ -7540,10 +7557,10 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
   const [combinationError, setCombinationError] = useState(null)
   const [showIngredientAdder, setShowIngredientAdder] = useState(false)
   const [adderQuery, setAdderQuery] = useState('')
-  const [currentWhiteboardId, setCurrentWhiteboardId] = useState(null)
+  const [currentWhiteboardId, setCurrentWhiteboardId, currentWhiteboardIdRef] = useSyncedState(null)
   const [currentIngredientsNodeId, setCurrentIngredientsNodeId] = useState(null)
-  const [currentRecipeListNodeId, setCurrentRecipeListNodeId] = useState(null)
-  const [currentRecipeNodeIds, setCurrentRecipeNodeIds] = useState({})
+  const [currentRecipeListNodeId, setCurrentRecipeListNodeId, currentRecipeListNodeIdRef] = useSyncedState(null)
+  const [currentRecipeNodeIds, setCurrentRecipeNodeIds, currentRecipeNodeIdsRef] = useSyncedState({})
   const [continueFromNodeId, setContinueFromNodeId] = useState(null)
   const [autoExpandRecipeNodeId, setAutoExpandRecipeNodeId] = useState(null)
   const [restoreNodeData, setRestoreNodeData] = useState({}) // card key → { nodeId, tried, notes } — siblings only, see buildContinueRestore
@@ -7579,8 +7596,6 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
   useEffect(() => { pendingRecipeNotesRef.current = pendingRecipeNotes }, [pendingRecipeNotes])
   const pendingRecipeTriedRef = useRef(pendingRecipeTried)
   useEffect(() => { pendingRecipeTriedRef.current = pendingRecipeTried }, [pendingRecipeTried])
-  const currentRecipeNodeIdsRef = useRef(currentRecipeNodeIds)
-  useEffect(() => { currentRecipeNodeIdsRef.current = currentRecipeNodeIds }, [currentRecipeNodeIds])
 
   // S32: the results session — the results list on screen plus the node ids
   // its cards bind to (by recipe NAME) and the whiteboard/list/ingredients
@@ -7729,19 +7744,34 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
   //    display on OTHER cards in the same batch is affected, not the rename
   //    itself. Reported in the session writeup as the one propagation case
   //    that's best-effort rather than guaranteed.
+  // S34: both handlers below read the cards and ids when they FIRE (the
+  // synced refs), never the click-time closure. A Save fires only after the
+  // card's detail fetch and the to_make insert, seconds after the click;
+  // writing click-time state then stored the skeleton as the saved recipe and
+  // wrote the list node without any See More cards that landed meanwhile.
+  // The card must still be on the current list — if the results were replaced
+  // in between, there is nothing of this list's to update.
+  const currentCard = (cardKey) => (resultRef.current?.suggestions || []).find(x => x.__cardKey === cardKey)
+  const syncListNode = (listId, label) => {
+    const latest = resultRef.current?.suggestions
+    if (!user || !listId || !latest || currentRecipeListNodeIdRef.current !== listId) return
+    supabase.from('exploration_nodes').update({ payload: { recipes: listForSave(latest) } }).eq('id', listId)
+      .then(({ error }) => { if (error) console.warn(`[${label}] sibling list sync failed (non-fatal):`, error.message) })
+  }
+
   const handleRecipeRename = async (cardKey, originalName, newName) => {
-    const session = resultsSessionRef.current
-    const nodeId = currentRecipeNodeIds[cardKey]
-    const existing = (result?.suggestions || []).find(x => x.__cardKey === cardKey)
+    const existing = currentCard(cardKey)
     const renamedSuggestion = existing
       ? { ...existing, display_name: newName, name_user_supplied: true }
       : { recipe_name: originalName, __cardKey: cardKey, display_name: newName, name_user_supplied: true }
+    const replaceCard = () => setResult(prev => prev ? { ...prev, suggestions: (prev.suggestions || []).map(x => x.__cardKey === cardKey ? { ...x, display_name: newName, name_user_supplied: true } : x) } : prev)
     // S34: a refined card has no node and its batch isn't the list node's —
     // the rename is on-screen only; neither the node nor the list is written.
-    if (existing?.__refined) {
-      setResult(prev => prev ? { ...prev, suggestions: (prev.suggestions || []).map(x => x.__cardKey === cardKey ? renamedSuggestion : x) } : prev)
-      return
-    }
+    if (existing?.__refined) { replaceCard(); return }
+    const session = resultsSessionRef.current
+    const nodeId = currentRecipeNodeIdsRef.current[cardKey]
+    const whiteboardId = currentWhiteboardIdRef.current
+    const listId = currentRecipeListNodeIdRef.current
     const nodePayload = { recipe: { ...renamedSuggestion, recipe_name: newName } }
 
     if (nodeId && user) {
@@ -7751,10 +7781,10 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
         if (!(cardKey in prev)) return prev
         const next = { ...prev }; delete next[cardKey]; return next
       })
-    } else if (user && currentWhiteboardId && currentRecipeListNodeId) {
+    } else if (user && existing && whiteboardId && listId) {
       try {
         const { data, error } = await supabase.from('exploration_nodes')
-          .insert({ whiteboard_id: currentWhiteboardId, parent_node_id: currentRecipeListNodeId, node_type: 'recipe', payload: nodePayload })
+          .insert({ whiteboard_id: whiteboardId, parent_node_id: listId, node_type: 'recipe', payload: nodePayload })
           .select('id').single()
         if (error) throw error
         if (data?.id && resultsSessionRef.current === session) setCurrentRecipeNodeIds(prev => ({ ...prev, [cardKey]: data.id }))
@@ -7764,58 +7794,43 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
     } else {
       setPendingRecipeNames(prev => ({ ...prev, [cardKey]: { originalName, newName } }))
     }
-    // Best-effort sibling-list sync — see comment above. Never blocks or
-    // throws past this point; the primary write above already succeeded.
-    // S32: the on-screen list is only this rename's to update while its
-    // session is still the one on screen — otherwise another session's
-    // card with the same name shows this rename. The list-node write below
-    // stays unconditional: it uses this session's own list id and
-    // suggestions, captured when the rename started.
-    // S32: not for a tweak node either — the list entry is the original
-    // recipe in-session; the card shows its own name/saved state.
-    if (resultsSessionRef.current === session && !(nodeId && tweakNodeIdsRef.current.has(nodeId))) setResult(prev => prev ? {
-      ...prev,
-      suggestions: (prev.suggestions || []).map(x => x.__cardKey === cardKey ? renamedSuggestion : x),
-    } : prev)
-    // S32: a tweak card's list entry is the ORIGINAL recipe — the tweak
-    // lives on its own node — so its rename/save isn't synced into the list.
-    if (user && currentRecipeListNodeId && result?.suggestions && !(nodeId && tweakNodeIdsRef.current.has(nodeId))) {
-      const updatedList = listForSave(result.suggestions.map(x => x.__cardKey === cardKey ? renamedSuggestion : x))
-      supabase.from('exploration_nodes').update({ payload: { recipes: updatedList } }).eq('id', currentRecipeListNodeId)
-        .then(({ error }) => { if (error) console.warn('[rename] sibling list sync failed (non-fatal, primary save already succeeded):', error.message) })
-    }
+    // S32: a tweak card's list entry is the ORIGINAL recipe — the tweak lives
+    // on its own node — so its rename isn't applied to the list or screen
+    // entry. S34: both from the current state, and only while this card is
+    // still on the list it was renamed on.
+    if (resultsSessionRef.current !== session || !currentCard(cardKey) || (nodeId && tweakNodeIdsRef.current.has(nodeId))) return
+    replaceCard()
+    syncListNode(listId, 'rename')
   }
 
   // Session 16, Change 1: the save-side twin of handleRecipeRename above —
-  // identical shape, identical reasoning (primary write to this suggestion's
-  // own node by stable id; best-effort sibling-list sync so a restored
-  // sibling card also shows as saved). This is what makes RecipeCard's
-  // isSaved check survive a remount: without persisting to_make_id
-  // somewhere durable, a fresh mount (navigate to Saved and back via In
-  // Progress — the exact sequence in the original bug) would have nothing to
-  // derive "already saved" from at all.
-  const handleRecipeSaved = async (cardKey, originalName, newId) => {
-    const session = resultsSessionRef.current
-    const nodeId = currentRecipeNodeIds[cardKey]
-    const existing = (result?.suggestions || []).find(x => x.__cardKey === cardKey)
-    const savedSuggestion = existing
-      ? { ...existing, to_make_id: newId }
-      : { recipe_name: originalName, __cardKey: cardKey, to_make_id: newId }
+  // primary write to this suggestion's own node by stable id; best-effort
+  // sibling-list sync so a restored sibling card also shows as saved.
+  // S34: `full` is the card's detailed recipe (ensureDetail's result) — the
+  // saved node/list entry is built from it, so a card saved without being
+  // opened stores the recipe, not the skeleton it showed when clicked.
+  const handleRecipeSaved = async (cardKey, originalName, newId, full = null) => {
+    const existing = currentCard(cardKey)
+    const detail = full ? stripInternalFields(full) : {}
+    const withSave = x => ({ ...x, ...detail, __cardKey: cardKey, to_make_id: newId })
+    const replaceCard = () => setResult(prev => prev ? { ...prev, suggestions: (prev.suggestions || []).map(x => x.__cardKey === cardKey ? withSave(x) : x) } : prev)
     // S34: a refined card is saved to On Deck (the to_make row, already
     // written) and nowhere else — no recipe node, no list-node sync.
-    if (existing?.__refined) {
-      setResult(prev => prev ? { ...prev, suggestions: (prev.suggestions || []).map(x => x.__cardKey === cardKey ? savedSuggestion : x) } : prev)
-      return
-    }
+    if (existing?.__refined) { replaceCard(); return }
+    const session = resultsSessionRef.current
+    const nodeId = currentRecipeNodeIdsRef.current[cardKey]
+    const whiteboardId = currentWhiteboardIdRef.current
+    const listId = currentRecipeListNodeIdRef.current
+    const savedSuggestion = withSave(existing || { recipe_name: originalName })
     const nodePayload = { recipe: savedSuggestion }
 
     if (nodeId && user) {
       const { error } = await writeCardPayload(nodeId, nodePayload.recipe, { to_make_id: newId })
       if (error) { console.warn('[save] node persist failed (non-fatal, to_make row already saved):', error.message) }
-    } else if (user && currentWhiteboardId && currentRecipeListNodeId) {
+    } else if (user && existing && whiteboardId && listId) {
       try {
         const { data, error } = await supabase.from('exploration_nodes')
-          .insert({ whiteboard_id: currentWhiteboardId, parent_node_id: currentRecipeListNodeId, node_type: 'recipe', payload: nodePayload })
+          .insert({ whiteboard_id: whiteboardId, parent_node_id: listId, node_type: 'recipe', payload: nodePayload })
           .select('id').single()
         if (error) throw error
         if (data?.id && resultsSessionRef.current === session) setCurrentRecipeNodeIds(prev => ({ ...prev, [cardKey]: data.id }))
@@ -7823,27 +7838,14 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
         console.warn('[save] node create failed (non-fatal, to_make row already saved):', err.message)
       }
     }
-    // Unlike rename, a failure here is never re-thrown to the caller — the
-    // to_make insert this follows has already succeeded and must not be
-    // reported as failed just because the node-side bookkeeping didn't land.
-    // Worst case if this fails: the card shows as unsaved again after a
-    // remount, which is the pre-existing (if wrong) behavior, not a new one.
+    // Unlike rename, a failure here is never re-thrown — the to_make insert
+    // has already succeeded and must not be reported as failed.
 
-    // S32: same split as handleRecipeRename — the screen only while this
-    // session is current; the list-node write below is this session's own.
-    // S32: not for a tweak node either — the list entry is the original
-    // recipe in-session; the card shows its own name/saved state.
-    if (resultsSessionRef.current === session && !(nodeId && tweakNodeIdsRef.current.has(nodeId))) setResult(prev => prev ? {
-      ...prev,
-      suggestions: (prev.suggestions || []).map(x => x.__cardKey === cardKey ? savedSuggestion : x),
-    } : prev)
-    // S32: a tweak card's list entry is the ORIGINAL recipe — the tweak
-    // lives on its own node — so its rename/save isn't synced into the list.
-    if (user && currentRecipeListNodeId && result?.suggestions && !(nodeId && tweakNodeIdsRef.current.has(nodeId))) {
-      const updatedList = listForSave(result.suggestions.map(x => x.__cardKey === cardKey ? savedSuggestion : x))
-      supabase.from('exploration_nodes').update({ payload: { recipes: updatedList } }).eq('id', currentRecipeListNodeId)
-        .then(({ error }) => { if (error) console.warn('[save] sibling list sync failed (non-fatal):', error.message) })
-    }
+    // S32: not for a tweak node — the list entry is the original recipe.
+    // S34: from the current state, only while the card is still on this list.
+    if (resultsSessionRef.current !== session || !currentCard(cardKey) || (nodeId && tweakNodeIdsRef.current.has(nodeId))) return
+    replaceCard()
+    syncListNode(listId, 'save')
   }
 
   // Drains anything buffered above the moment its node id becomes known —
@@ -7907,7 +7909,7 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
       window.removeEventListener('beforeunload', flush)
       flush()
     }
-  }, [])
+  }, [currentRecipeNodeIdsRef]) // a stable ref (useSyncedState) — runs once, as before
 
   // Session 11, Change 1: leaving this screen entirely (not just changing
   // step within it — this component stays mounted across those) invalidates
@@ -8363,7 +8365,10 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
       // there, rather than re-sorting the whole merged list (which used to
       // pull an existing card to a new position whenever a differently-ranked
       // suggestion arrived).
-      const mergedSuggestions = [...baseSuggestions, ...sortByOriginRank(newSuggestions)]
+      // S34: append onto the cards on screen NOW, not baseSuggestions as
+      // captured when this started — a Save/rename/detail that landed during
+      // the model call was otherwise dropped from the screen and list node.
+      const mergedSuggestions = [...(resultRef.current?.suggestions ?? baseSuggestions), ...sortByOriginRank(newSuggestions)]
       setNewBatchKeys(new Set(newSuggestions.map(s => s.__cardKey)))
 
       setResult(prev => ({
@@ -8505,7 +8510,10 @@ function ExplorationsScreen({ inventory, inventoryText, inventoryTags, onSaveOnD
       // append after what's already there — see the matching comment in
       // handleSeeMore.
       newSuggestions = withCardKeys(unshownPublished)
-      const mergedSuggestions = [...baseSuggestions, ...sortByOriginRank(newSuggestions)]
+      // S34: append onto the cards on screen NOW, not baseSuggestions as
+      // captured when this started — a Save/rename/detail that landed during
+      // the model call was otherwise dropped from the screen and list node.
+      const mergedSuggestions = [...(resultRef.current?.suggestions ?? baseSuggestions), ...sortByOriginRank(newSuggestions)]
       setNewBatchKeys(new Set(newSuggestions.map(s => s.__cardKey)))
 
       setResult(prev => ({
@@ -9726,7 +9734,7 @@ Rules:
             <div style={{ marginBottom: 28 }}>
               <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: C.green, marginBottom: 12 }}>Can Make Now ({canMake.length})</div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                {canMake.map((s, i) => { const isAutoExpand = autoExpandRecipeNodeId != null && s.__autoExpandNodeId === autoExpandRecipeNodeId; const nd = isAutoExpand ? autoExpandNodeData : restoreNodeData[s.__cardKey]; const isNew = newBatchKeys.has(s.__cardKey); const anchorHere = isNew && !firstNewAssigned; if (anchorHere) firstNewAssigned = true; return <div key={s.__cardKey ?? i} ref={anchorHere ? firstNewCardRef : null}><RecipeCard suggestion={stripInternalFields(s)} primaryIngredients={selected} onSaveOnDeck={onSaveOnDeck} user={user} whiteboardId={s.__refined ? null : currentWhiteboardId} recipeListNodeId={s.__refined ? null : currentRecipeListNodeId} recipeNodeIds={s.__refined ? null : currentRecipeNodeIds} notesUnavailableReason={s.__refined ? REFINED_NO_NODE_REASON : null} cardKey={s.__cardKey} onNodeChanged={nodeId => handleCardNodeChanged(s.__cardKey, nodeId)} autoExpand={isAutoExpand} restoreRecipeNodeId={isAutoExpand ? autoExpandRecipeNodeId : null} initialTried={nd?.tried || false} initialNotes={nd?.notes || ''} inventoryText={inventoryText} inventory={inventory} inventoryTags={inventoryTags} template={template} modifiers={{ frozen, lowABV, na }} onDetailFetched={(_name, patch) => handleSuggestionDetailFetched(s.__cardKey, patch)} onNotesSave={value => handleRecipeNotesSave(s.__cardKey, value)} onTriedToggle={(next, triedAt) => handleRecipeTriedToggle(s.__cardKey, next, triedAt)} isNew={isNew} onRename={newName => handleRecipeRename(s.__cardKey, s.recipe_name, newName)} toMake={toMake} onSaved={(_name, id) => handleRecipeSaved(s.__cardKey, s.recipe_name, id)} /></div> })}
+                {canMake.map((s, i) => { const isAutoExpand = autoExpandRecipeNodeId != null && s.__autoExpandNodeId === autoExpandRecipeNodeId; const nd = isAutoExpand ? autoExpandNodeData : restoreNodeData[s.__cardKey]; const isNew = newBatchKeys.has(s.__cardKey); const anchorHere = isNew && !firstNewAssigned; if (anchorHere) firstNewAssigned = true; return <div key={s.__cardKey ?? i} ref={anchorHere ? firstNewCardRef : null}><RecipeCard suggestion={stripInternalFields(s)} primaryIngredients={selected} onSaveOnDeck={onSaveOnDeck} user={user} whiteboardId={s.__refined ? null : currentWhiteboardId} recipeListNodeId={s.__refined ? null : currentRecipeListNodeId} recipeNodeIds={s.__refined ? null : currentRecipeNodeIds} notesUnavailableReason={s.__refined ? REFINED_NO_NODE_REASON : null} cardKey={s.__cardKey} onNodeChanged={nodeId => handleCardNodeChanged(s.__cardKey, nodeId)} autoExpand={isAutoExpand} restoreRecipeNodeId={isAutoExpand ? autoExpandRecipeNodeId : null} initialTried={nd?.tried || false} initialNotes={nd?.notes || ''} inventoryText={inventoryText} inventory={inventory} inventoryTags={inventoryTags} template={template} modifiers={{ frozen, lowABV, na }} onDetailFetched={(_name, patch) => handleSuggestionDetailFetched(s.__cardKey, patch)} onNotesSave={value => handleRecipeNotesSave(s.__cardKey, value)} onTriedToggle={(next, triedAt) => handleRecipeTriedToggle(s.__cardKey, next, triedAt)} isNew={isNew} onRename={newName => handleRecipeRename(s.__cardKey, s.recipe_name, newName)} toMake={toMake} onSaved={(_name, id, full) => handleRecipeSaved(s.__cardKey, s.recipe_name, id, full)} /></div> })}
               </div>
             </div>
           )}
@@ -9734,7 +9742,7 @@ Rules:
             <div style={{ marginBottom: 28 }}>
               <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: C.amber, marginBottom: 12 }}>Shopping Required ({worthBuying.length})</div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                {worthBuying.map((s, i) => { const isAutoExpand = autoExpandRecipeNodeId != null && s.__autoExpandNodeId === autoExpandRecipeNodeId; const nd = isAutoExpand ? autoExpandNodeData : restoreNodeData[s.__cardKey]; const isNew = newBatchKeys.has(s.__cardKey); const anchorHere = isNew && !firstNewAssigned; if (anchorHere) firstNewAssigned = true; return <div key={s.__cardKey ?? i} ref={anchorHere ? firstNewCardRef : null}><RecipeCard suggestion={stripInternalFields(s)} primaryIngredients={selected} onSaveOnDeck={onSaveOnDeck} user={user} whiteboardId={s.__refined ? null : currentWhiteboardId} recipeListNodeId={s.__refined ? null : currentRecipeListNodeId} recipeNodeIds={s.__refined ? null : currentRecipeNodeIds} notesUnavailableReason={s.__refined ? REFINED_NO_NODE_REASON : null} cardKey={s.__cardKey} onNodeChanged={nodeId => handleCardNodeChanged(s.__cardKey, nodeId)} autoExpand={isAutoExpand} restoreRecipeNodeId={isAutoExpand ? autoExpandRecipeNodeId : null} initialTried={nd?.tried || false} initialNotes={nd?.notes || ''} inventoryText={inventoryText} inventory={inventory} inventoryTags={inventoryTags} template={template} modifiers={{ frozen, lowABV, na }} onDetailFetched={(_name, patch) => handleSuggestionDetailFetched(s.__cardKey, patch)} onNotesSave={value => handleRecipeNotesSave(s.__cardKey, value)} onTriedToggle={(next, triedAt) => handleRecipeTriedToggle(s.__cardKey, next, triedAt)} isNew={isNew} onRename={newName => handleRecipeRename(s.__cardKey, s.recipe_name, newName)} toMake={toMake} onSaved={(_name, id) => handleRecipeSaved(s.__cardKey, s.recipe_name, id)} /></div> })}
+                {worthBuying.map((s, i) => { const isAutoExpand = autoExpandRecipeNodeId != null && s.__autoExpandNodeId === autoExpandRecipeNodeId; const nd = isAutoExpand ? autoExpandNodeData : restoreNodeData[s.__cardKey]; const isNew = newBatchKeys.has(s.__cardKey); const anchorHere = isNew && !firstNewAssigned; if (anchorHere) firstNewAssigned = true; return <div key={s.__cardKey ?? i} ref={anchorHere ? firstNewCardRef : null}><RecipeCard suggestion={stripInternalFields(s)} primaryIngredients={selected} onSaveOnDeck={onSaveOnDeck} user={user} whiteboardId={s.__refined ? null : currentWhiteboardId} recipeListNodeId={s.__refined ? null : currentRecipeListNodeId} recipeNodeIds={s.__refined ? null : currentRecipeNodeIds} notesUnavailableReason={s.__refined ? REFINED_NO_NODE_REASON : null} cardKey={s.__cardKey} onNodeChanged={nodeId => handleCardNodeChanged(s.__cardKey, nodeId)} autoExpand={isAutoExpand} restoreRecipeNodeId={isAutoExpand ? autoExpandRecipeNodeId : null} initialTried={nd?.tried || false} initialNotes={nd?.notes || ''} inventoryText={inventoryText} inventory={inventory} inventoryTags={inventoryTags} template={template} modifiers={{ frozen, lowABV, na }} onDetailFetched={(_name, patch) => handleSuggestionDetailFetched(s.__cardKey, patch)} onNotesSave={value => handleRecipeNotesSave(s.__cardKey, value)} onTriedToggle={(next, triedAt) => handleRecipeTriedToggle(s.__cardKey, next, triedAt)} isNew={isNew} onRename={newName => handleRecipeRename(s.__cardKey, s.recipe_name, newName)} toMake={toMake} onSaved={(_name, id, full) => handleRecipeSaved(s.__cardKey, s.recipe_name, id, full)} /></div> })}
               </div>
             </div>
           )}
