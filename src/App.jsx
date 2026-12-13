@@ -7166,7 +7166,7 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
     await changeDecision(index, { via: 'consult', ingredients: f.change, reason: f.reason, source: f.source, consult_at: f.at })
   }
 
-  // "Keep it": the user overrules a flag. Nothing else about the step changes.
+  // "Keep <choice>": the user overrules a flag. Nothing else about the step changes.
   const dismissFlag = (index) => {
     const cur = latestRef.current.walk
     const next = { ...cur, steps: cur.steps.map((s, i) => i === index ? { ...s, flag: null } : s) }
@@ -7284,7 +7284,7 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
 
   // Session 35: an action changes the build (bordered, no arrow); a
   // navigation link only takes you to a step (no border, arrow).
-  const actionBtn = (off) => ({ background: C.gold, border: `1px solid ${C.gold}`, borderRadius: 14, color: '#0f0f0f', fontSize: 12, fontWeight: 700, padding: '4px 12px', cursor: off ? 'default' : 'pointer', opacity: off ? 0.5 : 1 })
+  const actionBtn = (off, secondary = false) => ({ background: secondary ? 'none' : C.gold, border: `1px solid ${secondary ? C.border : C.gold}`, borderRadius: 14, color: secondary ? C.text : '#0f0f0f', fontSize: 12, fontWeight: secondary ? 600 : 700, padding: '4px 12px', cursor: off ? 'default' : 'pointer', opacity: off ? 0.5 : 1 })
   const navLink = (off) => ({ background: 'none', border: 'none', color: C.gold, fontSize: 12, fontWeight: 600, padding: '4px 2px', cursor: off ? 'default' : 'pointer', opacity: off ? 0.5 : 1 })
 
   const buildSoFar = decided.length > 0 && (
@@ -7293,7 +7293,7 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
         <div key={i} style={{ marginBottom: 8, ...(editing === i ? { background: C.gold + '10', borderRadius: 8, padding: '4px 8px', marginLeft: -8 } : {}) }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.07em', textTransform: 'uppercase', color: C.textFaint }}>{WALK_ROLE_TITLES[s.role]}</div>
-            {editing !== i && <button disabled={locked || editing != null} onClick={() => openEdit(i)} style={{ ...smallBtn(!!s.flag), opacity: locked || editing != null ? 0.5 : 1 }}>Change</button>}
+            {editing !== i && <button disabled={locked || editing != null} onClick={() => openEdit(i)} style={{ ...navLink(locked || editing != null), color: s.flag ? C.gold : C.textMuted }}>Reopen ↓</button>}
           </div>
           <div style={{ fontSize: 14, color: s.choice.via === 'skip' ? C.textFaint : C.text }}>
             {s.choice.via === 'skip' ? 'Skipped' : s.choice.ingredients.map(x => x.name).join(' + ')}
@@ -7308,8 +7308,8 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
               {editing !== i && (
                 <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
                   {s.flag.change?.length > 0 && <button disabled={locked || editing != null} onClick={() => applyAgreedChange(i)} style={actionBtn(locked || editing != null)}>Use {s.flag.change.map(x => x.name).join(' + ')} instead</button>}
-                  <button disabled={locked || editing != null} onClick={() => openEdit(i)} style={smallBtn(true)}>Change it →</button>
-                  <button disabled={locked} onClick={() => dismissFlag(i)} style={smallBtn(false)}>Keep it</button>
+                  {/* Reopening is the row's own link just above; the flag box holds only actions. */}
+                  <button disabled={locked} onClick={() => dismissFlag(i)} style={actionBtn(locked, true)}>{s.choice.via === 'skip' ? 'Keep it skipped' : `Keep ${walkChoiceLabel(s.choice)}`}</button>
                 </div>
               )}
             </div>
@@ -7346,12 +7346,12 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
     return (
       <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 14, padding: 16 }}>
         <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: C.textFaint, marginBottom: 4 }}>
-          {editing === index ? 'Changing step' : 'Step'} {index + 1} of {total} · {WALK_ROLE_TITLES[step.role]}{step.optional ? ' · optional' : ''}
+          {editing === index ? 'Reopened: step' : 'Step'} {index + 1} of {total} · {WALK_ROLE_TITLES[step.role]}{step.optional ? ' · optional' : ''}
         </div>
         {editing === index && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
             <div style={{ fontSize: 13, color: C.textMuted }}>Now: <b style={{ color: C.text }}>{walkChoiceLabel(step.choice)}</b>. Pick another and the rest of the build is kept and re-checked against it.</div>
-            <button disabled={busy === 'step' || conv.loading} onClick={cancelEdit} style={{ ...smallBtn(false), cursor: 'pointer', opacity: busy === 'step' || conv.loading ? 0.5 : 1, flexShrink: 0 }}>Cancel</button>
+            <button disabled={busy === 'step' || conv.loading} onClick={cancelEdit} style={{ ...navLink(busy === 'step' || conv.loading), color: C.textMuted, flexShrink: 0 }}>Leave as is</button>
           </div>
         )}
         {step.preset.length > 0 && <div style={{ fontSize: 13, color: C.gold, marginBottom: 6 }}>{step.preset.join(' + ')} — what you started from</div>}
@@ -7442,7 +7442,7 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
           </div>
           <button disabled={locked || editing != null} onClick={() => runFinish(latestRef.current.walk)}
             style={{ background: C.gold, border: `1px solid ${C.gold}`, borderRadius: 8, color: '#0f0f0f', fontSize: 13, fontWeight: 700, padding: '8px 14px', cursor: 'pointer', opacity: locked || editing != null ? 0.5 : 1 }}>
-            Update the drink →
+            Update the drink
           </button>
         </div>
       )}
@@ -7457,6 +7457,7 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
           whiteboardId={node?.whiteboardId || null}
           restoreRecipeNodeId={node?.id || null}
           autoExpand
+          showRefineCTA={false}
           initialTried={tried}
           initialNotes={node?.notes || ''}
           onTriedToggle={saveTried}
