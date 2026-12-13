@@ -3687,6 +3687,15 @@ function normalizeWalkOptions(raw, step) {
 // node's Tried flag), what they report IS evidence and should be taken as
 // fact. Session 35 wired it — until then nothing passed it, so a proposal on
 // a step reopened after a tasting was judged as pure prediction.
+//
+// KNOWN BUG, logged not fixed (S35): the JSON spec below asks for "a
+// bottle's exact BAR INVENTORY name when it refers to one". With sugars
+// listed in inventory, a "simple syrup" proposal came back as "Demerara
+// sugar" and the reply then argued for demerara — the proposal was replaced
+// by an inventory row before it was judged. Second instance of one family:
+// S29 offered grapefruit BITTERS as the substitute for grapefruit juice. In
+// both, an inventory name match overrode what the ingredient actually is
+// (a staple, a juice). A fix belongs to the matching, not this one prompt.
 async function evaluateWalkProposal(walk, index, messages, inventoryText, { tasting = null, signal } = {}) {
   const step = walk.steps[index]
   const t = TEMPLATE_MAP[walk.template]
