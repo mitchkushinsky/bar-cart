@@ -1325,6 +1325,66 @@ function stripCiteTags(val) {
   return val
 }
 
+// S35: PARSE-FAILURE LOG. Every model response records its stop_reason
+// and output tokens against the text it returned (rememberResponse), and
+// extractJSON counts each parse — success or failure — under the call's
+// label. That lets us tell format drift (stop_reason end_turn, but not
+// JSON) from real truncation (max_tokens), including on the retry paths
+// (explore-recipes, refine-explorations) that catch both alike and say
+// "cut off or invalid JSON". Truncation thrown BEFORE a parse
+// (detectTruncation, the stream's max_tokens check) is counted too.
+// The record stays on this device in localStorage, under bc_parse_log:
+// counts per label since the log started, plus the last 100 failures. Run
+// bcParseReport() in devtools to read it. Not gated by bc_diag, because
+// the point is to see what normal use produces.
+//
+// DECIDED (S35): the five web-search calls (explore-recipes, i.e. the
+// Build; suggestion-detail; named-skeleton; buffered-skeletons;
+// verify-buffer) are NOT to be converted to structured outputs, whatever
+// this log shows. In a live test (Sonnet 5.5 + web_search_20250305 +
+// json_schema), the call was accepted and returned valid JSON, but with no
+// citations at all: sources came back only as prose that the schema asked
+// for. The Build's provenance (S15 attribution, the four origin tiers)
+// depends on real citations. A model reporting its own sources is a
+// self-report, and that has burned us twice.
+const PARSE_LOG_KEY = 'bc_parse_log'
+const recentResponses = [] // [{ text, label, stop, out, max }], newest last, capped
+function rememberResponse(text, meta) {
+  recentResponses.push({ text, ...meta })
+  if (recentResponses.length > 40) recentResponses.shift()
+}
+function responseMetaFor(text) {
+  for (let i = recentResponses.length - 1; i >= 0; i--) if (recentResponses[i].text === text) return recentResponses[i]
+  // A caller that parses only part of a response (converseTweakStep's JSON part).
+  for (let i = recentResponses.length - 1; i >= 0; i--) if (text && recentResponses[i].text?.includes(text)) return recentResponses[i]
+  return null
+}
+function logParse(kind, meta, text) {
+  const label = meta?.label || 'unlabeled'
+  try {
+    const log = JSON.parse(localStorage.getItem(PARSE_LOG_KEY) || 'null') || { since: new Date().toISOString(), counts: {}, failures: [] }
+    const c = log.counts[label] ||= { ok: 0, fail: 0, truncated: 0, failStop: {} }
+    if (kind === 'ok') c.ok++
+    else if (kind === 'truncated') c.truncated++
+    else { c.fail++; const k = meta?.stop || 'unknown'; c.failStop[k] = (c.failStop[k] || 0) + 1 }
+    if (kind !== 'ok') {
+      const t = (text || '').trim()
+      log.failures.push({ at: new Date().toISOString(), label, kind, stop: meta?.stop || null, out: meta?.out ?? null, max: meta?.max ?? null, len: t.length, head: t.slice(0, 80), tail: t.length > 80 ? t.slice(-80) : '' })
+      if (log.failures.length > 100) log.failures.splice(0, log.failures.length - 100)
+    }
+    localStorage.setItem(PARSE_LOG_KEY, JSON.stringify(log))
+  } catch { /* storage unavailable — the console line below still fires */ }
+  if (kind !== 'ok') console.warn(`[parse-log] ${label} ${kind} stop_reason=${meta?.stop ?? 'unknown'} out=${meta?.out ?? '?'}/${meta?.max ?? '?'}`)
+}
+if (typeof window !== 'undefined') {
+  window.bcParseReport = () => {
+    const log = JSON.parse(localStorage.getItem(PARSE_LOG_KEY) || 'null')
+    if (!log) return 'No parses logged yet.'
+    console.table(Object.fromEntries(Object.entries(log.counts).map(([k, c]) => [k, { ok: c.ok, fail: c.fail, truncated: c.truncated, 'fail stop_reasons': JSON.stringify(c.failStop) }])))
+    return log
+  }
+}
+
 // Every fallback below is tried in order; a genuinely truncated response
 // (cut off mid-string, no closing brace anywhere) will still fail all three —
 // that's real truncation and not repairable by string surgery. What this
@@ -1333,7 +1393,17 @@ function stripCiteTags(val) {
 // even attempt — a real shape, since the model reliably opens with a fence
 // despite being told not to.
 function extractJSON(text) {
-  const t = text.trim()
+  const meta = responseMetaFor(text)
+  const parsed = extractJSONInner(text)
+  logParse(parsed === EXTRACT_FAILED ? 'fail' : 'ok', meta, text)
+  if (parsed !== EXTRACT_FAILED) return parsed
+  const err = new Error('Could not read that response — please try again.')
+  err.code = 'parse_failed'
+  throw err
+}
+const EXTRACT_FAILED = Symbol('extract failed')
+function extractJSONInner(text) {
+  const t = (text || '').trim()
   try { return JSON.parse(t) } catch (_) { /* fall through */ }
   const fenced = t.match(/```(?:json)?\s*([\s\S]*?)\s*```/)
   if (fenced) try { return JSON.parse(fenced[1]) } catch (_) { /* fall through */ }
@@ -1341,9 +1411,7 @@ function extractJSON(text) {
   const unfenced = openFence ? openFence[1] : t
   const obj = unfenced.match(/\{[\s\S]*\}/)
   if (obj) try { return JSON.parse(obj[0]) } catch (_) { /* fall through */ }
-  const err = new Error('Could not read that response — please try again.')
-  err.code = 'parse_failed'
-  throw err
+  return EXTRACT_FAILED
 }
 
 // Stored conversation turns carry UI-only fields (display, verdict) beside
@@ -1389,7 +1457,10 @@ async function callClaudeText(body, opts = {}) {
   const data = await res.json()
   const textBlock = (data.content || []).filter((b) => b.type === 'text').pop()
   const text = textBlock?.text?.trim() || ''
+  const meta = { label: opts.label, stop: data.stop_reason, out: data.usage?.output_tokens, max: body.max_tokens }
+  rememberResponse(text, meta)
   if (opts.detectTruncation && data.stop_reason === 'max_tokens') {
+    logParse('truncated', meta, text)
     const err = new Error('That response was too long and got cut off before it finished.')
     err.code = 'truncated'
     throw err
@@ -1423,12 +1494,16 @@ async function callClaude(body, opts = {}) {
   }
   const data = await res.json()
   const textBlock = (data.content || []).filter((b) => b.type === 'text').pop()
+  const meta = { label: opts.label, stop: data.stop_reason, out: data.usage?.output_tokens, max: body.max_tokens }
   if (!textBlock) {
+    logParse('fail', meta, '')
     const err = new Error('No text content in Claude response')
     err.code = 'parse_failed'
     throw err
   }
+  rememberResponse(textBlock.text, meta)
   if (opts.detectTruncation && data.stop_reason === 'max_tokens') {
+    logParse('truncated', meta, textBlock.text)
     const err = new Error('That response was too long and got cut off before it finished.')
     err.code = 'truncated'
     throw err
@@ -1449,7 +1524,7 @@ async function callClaude(body, opts = {}) {
 //                    never be treated as a complete answer
 // Pass opts.signal to cancel; the proxy then cancels upstream too. A
 // cancelled call rejects with err.code 'aborted'.
-async function callClaudeStream(body, { onText, signal } = {}) {
+async function callClaudeStream(body, { onText, signal, label } = {}) {
   const t0 = performance.now()
   let res
   try {
@@ -1524,7 +1599,9 @@ async function callClaudeStream(body, { onText, signal } = {}) {
     fail('incomplete', 'The connection dropped before the response finished. Please try again.')
   }
   if (!sawMessageStop) fail('incomplete', 'The response stopped before it finished. Please try again.')
-  if (stopReason === 'max_tokens') fail('truncated', 'That response was too long and got cut off before it finished.')
+  const meta = { label, stop: stopReason, out: outputTokens, max: body.max_tokens }
+  rememberResponse(text, meta)
+  if (stopReason === 'max_tokens') { logParse('truncated', meta, text); fail('truncated', 'That response was too long and got cut off before it finished.') }
   return { text, stopReason, inputTokens, cacheReadTokens, outputTokens, firstTextMs, totalMs: Math.round(performance.now() - t0) }
 }
 
@@ -1746,6 +1823,7 @@ async function callClaudeStreamDiag(body, label) {
     totalBlockCount: blockList.length,
   })}`)
 
+  rememberResponse(text, { label, stop: stopReason, out: outputTokens, max: body.max_tokens })
   return { text, inputTokens, outputTokens, stopReason, totalMs, searchMs, generationMs, searchCallCount, queries }
 }
 // ══════════════════════════════════════════════════════════════ END TEMP ═══
@@ -1908,7 +1986,7 @@ async function analyzeRecipePhoto(imageFiles, inventoryText) {
   // LLM-generated adaptation rather than a canonical published recipe; the
   // app has no way to tell, and a slightly loose 📖 beats no badge at all.
   try {
-    const data = await callClaude(body, { detectTruncation: true })
+    const data = await callClaude(body, { detectTruncation: true, label: 'recipe-photo' })
     return { data: { ...data, origin: 'published' }, body }
   } catch (err) {
     if (err.code !== 'truncated' && err.code !== 'parse_failed') throw err
@@ -1916,7 +1994,7 @@ async function analyzeRecipePhoto(imageFiles, inventoryText) {
     // first attempt gets exactly one retry, with a meaningfully larger
     // budget than the call it's retrying — not a repeat of the same call.
     const retryBody = buildBody(Math.round(MAX_TOKENS * 1.5))
-    const data = await callClaude(retryBody, { detectTruncation: true })
+    const data = await callClaude(retryBody, { detectTruncation: true, label: 'recipe-photo-retry' })
     return { data: { ...data, origin: 'published' }, body: retryBody }
   }
 }
@@ -1934,7 +2012,7 @@ async function analyzeCocktailName(name, inventoryText) {
   // Same reasoning as analyzeRecipePhoto: this path exists to retrieve the
   // canonical recipe for a named cocktail, never to invent one — origin is
   // a constant, not a model report.
-  const data = await callClaude(body)
+  const data = await callClaude(body, { label: 'cocktail-name' })
   return { data: { ...data, origin: 'published' }, body }
 }
 
@@ -1947,7 +2025,7 @@ async function analyzeCocktailNameTrainingOnly(name, inventoryText) {
       content: `Look up the canonical recipe for the cocktail "${name}" using your training knowledge. Then check each ingredient against the bar inventory and provide a full analysis.\n\n${sharedPromptSuffix(inventoryText, { includeBottleNotes: true })}`,
     }],
   }
-  const data = await callClaude(body)
+  const data = await callClaude(body, { label: 'cocktail-name-training' })
   data._trainingDataFallback = true
   data.origin = 'published'
   return { data, body }
@@ -1990,7 +2068,7 @@ async function analyzeBarMenu(menuFile, cocktailName, inventoryText, cocktailPho
   // spelled out — closer to a reconstruction than a transcription of a known
   // recipe. Left unset (no badge, matching current behavior) rather than
   // guessing at "published".
-  return { data: await callClaude(body), body }
+  return { data: await callClaude(body, { label: 'bar-menu' }), body }
 }
 
 function buildTemplateContext(templateId, modifiers) {
@@ -2148,7 +2226,7 @@ cross_template_suggestion must be null (not omitted) when there is no genuine ma
   const __diagT0 = diagLabel ? performance.now() : null
   const firstText = diagLabel
     ? (await callClaudeStreamDiag(body, diagLabel)).text
-    : await callClaudeText(body)
+    : await callClaudeText(body, { label: 'explore-recipes' })
   let data
   try {
     data = extractJSON(firstText)
@@ -2164,7 +2242,7 @@ cross_template_suggestion must be null (not omitted) when there is no genuine ma
     }
     const retryText = diagLabel
       ? (await callClaudeStreamDiag(retryBody, `${diagLabel}-retry`)).text
-      : await callClaudeText(retryBody)
+      : await callClaudeText(retryBody, { label: 'explore-recipes-retry' })
     data = extractJSON(retryText)
   }
   if (diagLabel) console.log(`[DIAG:${diagLabel}] analyzeExplorationsRecipes total fn time ms`, Math.round(performance.now() - __diagT0))
@@ -2291,7 +2369,7 @@ This is a first-pass listing, not the full analysis — the user picks it before
 "suggestion" must be null (not omitted) if no honest fit exists. Do NOT include instructions, glass_type, technique_notes, difficulty, difficulty_note, watch_outs, or a per-ingredient ownership breakdown — none of that is being asked for here.`,
     }],
   }
-  const text = diagLabel ? (await callClaudeStreamDiag(body, diagLabel)).text : await callClaudeText(body)
+  const text = diagLabel ? (await callClaudeStreamDiag(body, diagLabel)).text : await callClaudeText(body, { label: 'regenerate-original' })
   try {
     const parsed = extractJSON(text)
     return parsed?.suggestion || null
@@ -2401,7 +2479,7 @@ cross_template_suggestion is always null from this call — leave it exactly as 
       if (r.stopReason === 'max_tokens') { const e = new Error('truncated'); e.code = 'truncated'; throw e }
       firstText = r.text
     } else {
-      firstText = await callClaudeText(body, { detectTruncation: true })
+      firstText = await callClaudeText(body, { detectTruncation: true, label: 'explore-originals' })
     }
     data = extractJSON(firstText)
   } catch (firstErr) {
@@ -2416,7 +2494,7 @@ cross_template_suggestion is always null from this call — leave it exactly as 
     if (diagLabel) {
       retryText = (await callClaudeStreamDiag(retryBody, `${diagLabel}-retry`)).text
     } else {
-      retryText = await callClaudeText(retryBody, { detectTruncation: true })
+      retryText = await callClaudeText(retryBody, { detectTruncation: true, label: 'explore-originals-retry' })
     }
     data = extractJSON(retryText)
   }
@@ -2574,7 +2652,7 @@ ${isPublished ? '' : 'watch_outs must be null (not omitted) when there is nothin
 bottle_note must be null (not omitted) for every ingredient where nothing genuinely needed to be said.`,
     }],
   }
-  const text = diagLabel ? (await callClaudeStreamDiag(body, diagLabel)).text : await callClaudeText(body)
+  const text = diagLabel ? (await callClaudeStreamDiag(body, diagLabel)).text : await callClaudeText(body, { label: 'suggestion-detail' })
   return stripCiteTags(extractJSON(text))
 }
 
@@ -2673,7 +2751,7 @@ This is a first-pass listing, not the full analysis — the user opens it to see
 "more_published_exist": report your genuine knowledge of whether other published recipes exist in this template beyond this one — same honesty bar as elsewhere, true unless you're genuinely confident there's nothing else. Do NOT include instructions, glass_type, technique_notes, difficulty, difficulty_note, watch_outs, or a per-ingredient ownership breakdown here — none of that is being asked for.`,
     }],
   }
-  const text = diagLabel ? (await callClaudeStreamDiag(body, diagLabel)).text : await callClaudeText(body)
+  const text = diagLabel ? (await callClaudeStreamDiag(body, diagLabel)).text : await callClaudeText(body, { label: 'named-skeleton' })
   const data = stripCiteTags(extractJSON(text))
   if (data?.suggestion) data.suggestion.origin_flag = 'from_recipe'
   data.more_published_exist = data?.more_published_exist === true
@@ -2746,7 +2824,7 @@ This is a first-pass listing, not the full analysis — the user picks one to op
 }`,
     }],
   }
-  const text = diagLabel ? (await callClaudeStreamDiag(body, diagLabel)).text : await callClaudeText(body)
+  const text = diagLabel ? (await callClaudeStreamDiag(body, diagLabel)).text : await callClaudeText(body, { label: 'buffered-skeletons' })
   const data = stripCiteTags(extractJSON(text))
   const byNormName = {}
   candidates.forEach(c => { byNormName[c.name.trim().toLowerCase()] = c })
@@ -2816,7 +2894,7 @@ Return ONLY valid JSON with no markdown fences:
 }`,
     }],
   }
-  const text = diagLabel ? (await callClaudeStreamDiag(body, diagLabel)).text : await callClaudeText(body)
+  const text = diagLabel ? (await callClaudeStreamDiag(body, diagLabel)).text : await callClaudeText(body, { label: 'verify-buffer' })
   const data = stripCiteTags(extractJSON(text))
   return (Array.isArray(data?.candidates) ? data.candidates : [])
     .filter(c => c?.name && typeof c.name === 'string')
@@ -2903,7 +2981,7 @@ Return ONLY valid JSON with no markdown fences:
 watch_outs must be null (not omitted) when there is nothing worth flagging, and for every suggestion whose origin_flag is "from_recipe." bottle_note must be null (not omitted) for every ingredient where nothing genuinely needed to be said.`,
     }],
   }
-  const firstText = await callClaudeText(body)
+  const firstText = await callClaudeText(body, { label: 'refine-explorations' })
   try {
     return extractJSON(firstText)
   } catch (_) {
@@ -2915,7 +2993,7 @@ watch_outs must be null (not omitted) when there is nothing worth flagging, and 
         { role: 'assistant', content: firstText },
         { role: 'user', content: 'Your previous response was cut off or invalid JSON. Please return ONLY the complete valid JSON object, no other text.' },
       ],
-    })
+    }, { label: 'refine-explorations-retry' })
     try {
       return extractJSON(retryText)
     } catch (_) {
@@ -2950,7 +3028,7 @@ Pick exactly one template id that best fits these ingredients. Return ONLY valid
       model: MODEL,
       max_tokens: 200,
       messages: [{ role: 'user', content: prompt }],
-    })
+    }, { label: 'resolve-template' })
     if (parsed?.template && TEMPLATE_MAP[parsed.template]) return parsed.template
   } catch (_) { /* fall through to default */ }
   return 'sour'
@@ -3028,7 +3106,7 @@ Return ONLY valid JSON, no markdown fences:
     const r = await callClaudeStreamDiag(body, diagLabel)
     return extractJSON(r.text)
   }
-  return await callClaude(body)
+  return await callClaude(body, { label: 'contextual-affinities' })
 }
 
 // Session 12, Change 2 (revised): forms are fetched on tap, not generated
@@ -3076,7 +3154,7 @@ Return ONLY valid JSON, no markdown fences:
     const r = await callClaudeStreamDiag(body, diagLabel)
     return extractJSON(r.text)
   }
-  return await callClaude(body)
+  return await callClaude(body, { label: 'flavor-forms' })
 }
 
 // Session 29, Change 1: when a recipe's bottle isn't on hand but several
@@ -3107,7 +3185,7 @@ Return ONLY JSON, no markdown fences:
 {"pick": "exact name from the list", "why": "one line, max 18 words: the specific trait it shares with ${ingredientName}", "alternatives": [{"name": "exact name from the list", "difference": "max 14 words: how the drink would differ with it"}]}
 ${two ? '"alternatives" is the other bottle, compared against the pick.' : '"alternatives": the one or two next-closest bottles only — never more than two. Leave the rest out.'}
 Name only bottles from the list. Voice: terse, direct — a bartender telling you which bottle to reach for, not a tasting note. If you don't know a bottle's character well, say something general and true about it rather than something specific you're unsure of.`
-  const data = await callClaude({ model: MODEL, max_tokens: 300, messages: [{ role: 'user', content: prompt }] })
+  const data = await callClaude({ model: MODEL, max_tokens: 300, messages: [{ role: 'user', content: prompt }] }, { label: 'bottle-choice' })
   const byName = new Map(candidates.map(c => [normalizeForMatch(c.spirit), c.spirit]))
   const pick = byName.get(normalizeForMatch(data?.pick))
   if (!pick || !data?.why) throw new Error('bottle choice named a bottle outside the list')
@@ -3243,7 +3321,7 @@ Exactly ten entries, every id listed above exactly once, ranked best fit first.`
   const streamedIds = new Set()
   let firstEntryMs = null
   const t0 = performance.now()
-  const result = await callClaudeStream(body, {
+  const result = await callClaudeStream(body, { label: 'template-guidance',
     signal,
     onText: text => {
       for (const e of scan(text)) {
@@ -3351,10 +3429,10 @@ Return a revised version of just this one suggestion in the same JSON structure 
   // truncation throws before extractJSON, and the one retry is a fresh
   // attempt at 1.5× the budget (the hotfix rule), not a continuation.
   try {
-    return extractJSON(await callClaudeText(body, { detectTruncation: true }))
+    return extractJSON(await callClaudeText(body, { detectTruncation: true, label: 'tweak' }))
   } catch (err) {
     if (err.code !== 'truncated' && err.code !== 'parse_failed') throw err
-    return extractJSON(await callClaudeText({ ...body, max_tokens: Math.round(body.max_tokens * 1.5) }, { detectTruncation: true }))
+    return extractJSON(await callClaudeText({ ...body, max_tokens: Math.round(body.max_tokens * 1.5) }, { detectTruncation: true, label: 'tweak-retry' }))
   }
 }
 
@@ -3397,10 +3475,10 @@ ${recipeSummary}${tastingContext ? `\n\n${tastingContext}` : ''}${tweakHistory.l
     const retryBudget = Math.round(body.max_tokens * 1.5)
     let text
     try {
-      text = await callClaudeText(body, { detectTruncation: true })
+      text = await callClaudeText(body, { detectTruncation: true, label: 'converse-tweak' })
     } catch (err) {
       if (err.code !== 'truncated') throw err
-      text = await callClaudeText({ ...body, max_tokens: retryBudget }, { detectTruncation: true })
+      text = await callClaudeText({ ...body, max_tokens: retryBudget }, { detectTruncation: true, label: 'converse-tweak-retry' })
     }
     const sepIdx = text.indexOf('---JSON---')
     const synthesisText = (sepIdx >= 0 ? text.slice(0, sepIdx) : text).trim()
@@ -3411,12 +3489,12 @@ ${recipeSummary}${tastingContext ? `\n\n${tastingContext}` : ''}${tweakHistory.l
       const retryText = await callClaudeText({
         model: MODEL, max_tokens: retryBudget, system,
         messages: [...finalMessages, { role: 'assistant', content: text }, { role: 'user', content: 'Return ONLY the revised recipe as valid JSON, no other text.' }],
-      }, { detectTruncation: true })
+      }, { detectTruncation: true, label: 'converse-tweak-json-retry' })
       try { revised = extractJSON(retryText) } catch (_) {}
     }
     return { synthesisText, revised }
   } else {
-    const text = await callClaudeText({ model: MODEL, max_tokens: 300, system, messages: toApiMessages(messages) })
+    const text = await callClaudeText({ model: MODEL, max_tokens: 300, system, messages: toApiMessages(messages) }, { label: 'converse-tweak-reply' })
     return { text }
   }
 }
@@ -3586,7 +3664,7 @@ Return ONLY JSON, no markdown fences: {"seeds": [{"seed": "exact text as given",
   // 44.7% ABV). Only the ambiguous rest is the model's call.
   const byTag = seeds.map(s => roleFromGenericType(owned[s.trim().toLowerCase()]?.generic_type))
   if (byTag.every(Boolean)) return { seedRoles: seeds.map((seed, i) => ({ seed, role: byTag[i] })), usage: null }
-  const r = await callClaudeStream({ model: MODEL, max_tokens: 200, messages: [{ role: 'user', content: prompt }] }, { signal })
+  const r = await callClaudeStream({ model: MODEL, max_tokens: 200, messages: [{ role: 'user', content: prompt }] }, { signal, label: 'walk-seeds' })
   const data = extractJSON(r.text)
   const roles = seeds.map((seed, i) => {
     if (byTag[i]) return { seed, role: byTag[i] }
@@ -3652,7 +3730,7 @@ Return ONLY valid JSON, no markdown fences:
   const body = { model: MODEL, max_tokens: 1400, messages: [{ role: 'user', content: [walkInventoryBlock(inventoryText), { type: 'text', text: prompt }] }] }
   const scan = makeArrayElementScanner('options')
   const streamed = []
-  const r = await callClaudeStream(body, {
+  const r = await callClaudeStream(body, { label: 'walk-step',
     signal,
     onText: text => {
       for (const o of scan(text)) streamed.push(o)
@@ -3724,7 +3802,7 @@ Reply ONLY with JSON, no markdown fences:
 "works": you'd make it as proposed. "caution": it works with a real cost worth knowing. "clashes": you'd advise against it.`
   // S35: 300 -> 500. With the reopen context and the tasted stance, replies
   // measured 239-256 output tokens and one of three hit 300 and truncated.
-  const r = await callClaudeStream({ model: MODEL, max_tokens: 500, system: [walkInventoryBlock(inventoryText), { type: 'text', text: system }], messages: toApiMessages(messages) }, { signal })
+  const r = await callClaudeStream({ model: MODEL, max_tokens: 500, system: [walkInventoryBlock(inventoryText), { type: 'text', text: system }], messages: toApiMessages(messages) }, { signal, label: 'walk-proposal' })
   const data = extractJSON(r.text)
   const verdict = ['works', 'caution', 'clashes'].includes(data?.verdict) ? data.verdict : 'caution'
   const ingredients = normalizeWalkOptions([{ ingredients: data?.ingredients || [] }], step)[0]?.ingredients || []
@@ -3785,7 +3863,7 @@ Return ONLY valid JSON, no markdown fences:
   "notes_check": [{ "step": 1, "holds": true, "note": "string — max 15 words" }]
 }`
   // S33: 900 -> 1400 for claude-sonnet-5-5, which writes ~2x Sonnet 4.5 here (867 of 900 measured).
-  const r = await callClaudeStream({ model: MODEL, max_tokens: 1400, messages: [{ role: 'user', content: [walkInventoryBlock(inventoryText), { type: 'text', text: prompt }] }] }, { signal })
+  const r = await callClaudeStream({ model: MODEL, max_tokens: 1400, messages: [{ role: 'user', content: [walkInventoryBlock(inventoryText), { type: 'text', text: prompt }] }] }, { signal, label: 'walk-finish' })
   const data = extractJSON(r.text)
   if (!data?.recipe_name || !Array.isArray(data?.recipe) || data.recipe.length === 0) throw new Error('The finished recipe came back incomplete.')
   const kind = ['is_known', 'relative', 'none'].includes(data?.relative?.kind) ? data.relative.kind : 'none'
@@ -3883,7 +3961,7 @@ Everything else they chose is KEPT — nothing gets thrown out on their behalf. 
 
 Return ONLY valid JSON, no markdown fences:
 {"summary": "string", "conflicts": [{"step": 1, "reason": "string"}]}`
-  const r = await callClaudeStream({ model: MODEL, max_tokens: 500, messages: [{ role: 'user', content: [walkInventoryBlock(inventoryText), { type: 'text', text: prompt }] }] }, { signal })
+  const r = await callClaudeStream({ model: MODEL, max_tokens: 500, messages: [{ role: 'user', content: [walkInventoryBlock(inventoryText), { type: 'text', text: prompt }] }] }, { signal, label: 'walk-reeval' })
   const data = extractJSON(r.text)
   if (!data || typeof data.summary !== 'string') throw new Error('The re-check came back incomplete.')
   return { summary: data.summary.trim(), conflicts: normalizeWalkFlags(data.conflicts, walk, { exclude: changedIndex }), usage: walkUsage('re-evaluate', r) }
@@ -3946,7 +4024,7 @@ Reply ONLY with JSON, no markdown fences:
 {"message": "${tasted ? 'report' : 'prediction'} | question | decision", ${tasted ? '' : '"assessment": "the balance worked out from the amounts — max 25 words", "verdict": "agree | disagree, or null unless message is prediction", '}"reply": "max 2 sentences", "slots": [{"step": 1, "kind": "ingredient | amount", "reason": "max 20 words — what this step has to do with it", "change": null}]}
 "slots": the steps responsible${tasted ? '' : ' — for a prediction, only when you agree; empty when you disagree'}.
 "change" (kind "ingredient" only): the specific replacement for that step — [{"name": "...", "kind": "bottle | staple"}] — but ONLY when this conversation has actually settled on one: they named it and you agree, or you named it in an earlier reply and they have since accepted it. A replacement you are suggesting for the first time in THIS reply is not settled — name it in "reply" and leave "change" null; they can take it up in their answer. Also null when it's still open, when it's about how much, or when they pushed back. A bottle is named exactly as the BAR INVENTORY lists it; a staple as the staple itself ("demerara syrup"), not its pantry ingredient.`
-  const r = await callClaudeStream({ model: MODEL, max_tokens: CONSULT_MAX_TOKENS, system: [walkInventoryBlock(inventoryText), { type: 'text', text: system }], messages: toApiMessages(messages), output_config: { format: { type: 'json_schema', schema: consultSchema(tasted) } } }, { signal })
+  const r = await callClaudeStream({ model: MODEL, max_tokens: CONSULT_MAX_TOKENS, system: [walkInventoryBlock(inventoryText), { type: 'text', text: system }], messages: toApiMessages(messages), output_config: { format: { type: 'json_schema', schema: consultSchema(tasted) } } }, { signal, label: 'walk-consult' })
   const data = extractJSON(r.text)
   if (!data?.reply) throw new Error('That didn’t come back.')
   // S35: only a literal agree/disagree on a prediction is a verdict. It used
@@ -4879,7 +4957,7 @@ function Results({ result, feedbackNote, shoppingList, onAddToList, favorites, o
           role: 'user',
           content: `Describe ${item.ingredient} briefly for a cocktail enthusiast: its flavor profile, common cocktail uses, and what cocktail families or drink styles it belongs to. 2-3 sentences max.`,
         }],
-      })
+      }, { label: 'ingredient-drawer' })
       setFlavorCache(prev => ({ ...prev, [item.ingredient]: text }))
     } catch (_) {
       setFlavorCache(prev => ({ ...prev, [item.ingredient]: 'Could not load flavor profile.' }))
@@ -9156,7 +9234,7 @@ Rules:
         model: MODEL,
         max_tokens: 800,
         messages: [{ role: 'user', content: prompt }],
-      })
+      }, { label: 'suggestion-detail-extras' })
       setCombinationData(parsed)
       if (stepRef.current === 'affinities' || stepRef.current === 'combination') setStep('combination')
     } catch (err) {
@@ -11697,10 +11775,10 @@ Otherwise, revise your response accordingly and return the same JSON structure, 
         // extractJSON instead of surfacing as "Could not read that
         // response", and the one retry is a fresh call at 1.5× the budget.
         try {
-          revised = await callClaude(feedbackBody, { detectTruncation: true })
+          revised = await callClaude(feedbackBody, { detectTruncation: true, label: 'feedback' })
         } catch (err) {
           if (err.code !== 'truncated' && err.code !== 'parse_failed') throw err
-          revised = await callClaude({ ...feedbackBody, max_tokens: Math.round(feedbackBody.max_tokens * 1.5) }, { detectTruncation: true })
+          revised = await callClaude({ ...feedbackBody, max_tokens: Math.round(feedbackBody.max_tokens * 1.5) }, { detectTruncation: true, label: 'feedback-retry' })
         }
         // A question leaves the conversation where it was: the answer isn't
         // a new version of the recipe for the next adjustment to build on.
