@@ -6879,13 +6879,16 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
   const [busy, setBusy] = useState(null) // 'starting' | 'step' | 'finishing' | 'reeval' | null
   const [error, setError] = useState(null) // { message, retry }
   const [proposal, setProposal] = useState('')
-  const [conv, setConv] = useState({ index: null, messages: [], result: null, loading: false, error: null })
+  // S35: conv and editing are read by async writers (refreshOpenStep below)
+  // when their calls land, not when they were sent — useSyncedState, as in
+  // 9be6d59, so those reads see the current value instead of the click's.
+  const [conv, setConv, convRef] = useSyncedState({ index: null, messages: [], result: null, loading: false, error: null })
   const [affinities, setAffinities] = useState([])
   const [affinitiesOpen, setAffinitiesOpen] = useState(false)
   // Session 31: going back. `editing` is the decided step reopened for a
   // change (jump-to-slot); `tried` mirrors the node's Tried flag, which is
   // what decides how anything said about the finished drink is read.
-  const [editing, setEditing] = useState(null)
+  const [editing, setEditing, editingRef] = useSyncedState(null)
   const [tried, setTried] = useState(false)
   const [consult, setConsult] = useState({ messages: [], loading: false, error: null, tasted: null })
   const [consultText, setConsultText] = useState('')
@@ -7178,6 +7181,22 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
     if (i >= 0 && !cur.steps[i].options) runStep(cur, i)
   }
 
+  // S35: the ninth capture-then-write instance. A step opened over one flag
+  // reasons its options against that flag (options_flag_at); a consult reply
+  // or re-check that lands a NEWER flag on the step while it's still open
+  // left those options standing. Writers call this with the walk they just
+  // wrote and it reads which step is open NOW, via the ref. A proposal still
+  // being weighed for that step is left alone — regenerating would abort it
+  // (same lane) — and the step regenerates the next time it's opened.
+  const refreshOpenStep = (w) => {
+    const i = editingRef.current
+    if (i == null) return
+    const s = w.steps[i]
+    if (!s?.flag || s.options_flag_at === s.flag.at) return
+    if (convRef.current.loading && convRef.current.index === i) return
+    runStep(w, i)
+  }
+
   const runReevaluate = async (w, index, from) => {
     setBusy('reeval'); setError(null)
     try {
@@ -7190,6 +7209,7 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
       if (DIAG_ON) console.log(`[DIAG:creation-reeval] ${JSON.stringify(res.usage)} conflicts=${res.conflicts.length}`)
       setWalk(next); setBusy(null)
       persist(next, latestRef.current.recipe)
+      refreshOpenStep(next)
     } catch (err) {
       if (err.code === 'aborted') return
       setBusy(null)
@@ -7248,6 +7268,7 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
       if (DIAG_ON) console.log(`[DIAG:creation-${tasted ? 'tasting' : 'prediction'}] ${JSON.stringify(res.usage)} slots=${res.slots.length} changes=${res.slots.filter(x => x.change).length}`)
       setWalk(next); persist(next, r)
       setConsult({ messages: withReply, loading: false, error: null, tasted })
+      refreshOpenStep(next)
     } catch (err) {
       if (err.code === 'aborted') return
       setConsult(c => ({ ...c, messages: prior, loading: false, error: err.message || 'That didn’t come back.' }))
