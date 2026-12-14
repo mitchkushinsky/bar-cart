@@ -3478,7 +3478,7 @@ function describeWalkBuild(walk, uptoIndex) {
     if (c.via === 'skip') return `${i + 1}. ${WALK_ROLE_TITLES[s.role]} (optional): skipped — ${c.reason || 'not needed'}`
     const names = c.ingredients.map(x => x.name).join(' + ')
     const how = c.via === 'proposal' ? `the user's own proposal${c.verdict === 'clashes' ? ', kept over your objection' : ''}`
-      : c.via === 'consult' ? `agreed with them ${c.source === 'tasting' ? 'after they made and tasted the drink' : 'after their concern before making it'} — settled, not one option among several`
+      : c.via === 'consult' ? `${c.message === 'decision' ? 'their own decision in conversation with you' : `agreed with them ${c.source === 'tasting' ? 'after they made and tasted the drink' : c.message === 'question' ? 'after their question before making it' : 'after their concern before making it'}`} — settled, not one option among several`
       : 'chosen from your options'
     return `${i + 1}. ${WALK_ROLE_TITLES[s.role]}: ${names} (${how})${c.reason ? ` — ${c.reason}` : ''}`
   })
@@ -3523,12 +3523,15 @@ function describeReopenContext(walk, index, tasted) {
   const parts = [`THIS STEP IS BEING RECONSIDERED. It is currently: ${current}. Everything else in the build stays as decided.`]
   const f = s.flag
   if (f) {
-    const why = { change: 'a later change elsewhere in the build no longer fits it', tasting: 'what they tasted points here', prediction: 'their concern before making it points here, and you agreed' }[f.source] || 'it was flagged'
+    const why = f.source === 'change' ? 'a later change elsewhere in the build no longer fits it'
+      : f.message === 'decision' ? 'they decided, talking it over with you, to change it'
+      : f.message === 'question' ? 'your answer to their question recommended changing it'
+      : { tasting: 'what they tasted points here', prediction: 'their concern before making it points here, and you agreed' }[f.source] || 'it was flagged'
     parts.push(`WHY IT WAS REOPENED — ${why}: ${f.reason}${f.kind === 'amount' ? ' (the issue raised was HOW MUCH, not what — the current choice may still be right)' : ''}`)
   }
   const conv = consultForFlag(walk, f) || (tasted ? (walk.consults || []).filter(x => x.tasted).at(-1) : null)
   if (conv?.messages?.length) {
-    const head = conv.tasted ? 'WHAT THEY TASTED, AND WHAT YOU SAID (their report is evidence — take it as fact):' : 'THEIR CONCERN BEFORE MAKING IT, AND WHAT YOU SAID (prediction on both sides):'
+    const head = conv.tasted ? 'WHAT THEY TASTED, AND WHAT YOU SAID (their report is evidence — take it as fact):' : 'WHAT THEY SAID BEFORE MAKING IT, AND WHAT YOU SAID (nothing tasted yet):'
     parts.push(`${head}\n${conv.messages.map(m => `${m.role === 'user' ? 'Them' : 'You'}: ${m.content}`).join('\n')}`)
   }
   if (f?.change?.length) parts.push(`THAT CONVERSATION SETTLED ON: ${f.change.map(x => x.name).join(' + ')} for this step. They reopened the step anyway, so they may want to weigh it again — include it.`)
@@ -3536,6 +3539,8 @@ function describeReopenContext(walk, index, tasted) {
   // a tasting that blamed it is evidence against it; an agreed prediction is
   // your own judgment against it; a later change elsewhere is only a doubt.
   const again = !f || f.kind === 'amount' ? null
+    : f.message === 'decision' ? `They decided to move off ${current}: don't offer it again.`
+    : f.message === 'question' ? `Offer ${current} again only if you'd still defend it, and say why.`
     : f.source === 'tasting' ? `What they tasted ruled out ${current} here: don't offer it again, alone or as part of a split.`
     : f.source === 'prediction' ? `You agreed ${current} is the problem: offer it again only if you've genuinely changed your mind, and say why.`
     : `Offer ${current} again only if you'd still defend it given the change, and say why.`
@@ -3899,6 +3904,22 @@ function namedEarlier(name, text) {
   return words.some(w => hay.includes(` ${w} `) || hay.includes(` ${w}s `))
 }
 
+// S35: the consult's reply format is enforced by the API (structured
+// outputs), not only asked for. Asked-for JSON failed on a plain question —
+// the model answered in prose — 1/20 with the real inventory and 5/20 with
+// a short one, surfacing as "Could not read that response".
+const CONSULT_CHANGE_SCHEMA = { anyOf: [{ type: 'null' }, { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, kind: { type: 'string', enum: ['bottle', 'staple'] } }, required: ['name', 'kind'], additionalProperties: false } }] }
+function consultSchema(tasted) {
+  const slot = { type: 'object', properties: { step: { type: 'integer' }, kind: { type: 'string', enum: ['ingredient', 'amount'] }, reason: { type: 'string' }, change: CONSULT_CHANGE_SCHEMA }, required: ['step', 'kind', 'reason', 'change'], additionalProperties: false }
+  const properties = {
+    message: { type: 'string', enum: [tasted ? 'report' : 'prediction', 'question', 'decision'] },
+    ...(tasted ? {} : { assessment: { type: 'string' }, verdict: { anyOf: [{ type: 'null' }, { type: 'string', enum: ['agree', 'disagree'] }] } }),
+    reply: { type: 'string' },
+    slots: { type: 'array', items: slot },
+  }
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false }
+}
+
 async function consultOnCreation(walk, recipe, messages, inventoryText, { tasted, signal } = {}) {
   const t = TEMPLATE_MAP[walk.template]
   const stance = tasted
@@ -3907,6 +3928,11 @@ async function consultOnCreation(walk, recipe, messages, inventoryText, { tasted
   const system = `You are an expert craft bartender. You built this ${t.name} with them one role at a time. ${REFINE_VOICE} Max 2 sentences per reply.
 
 ${stance}
+
+WHAT THEY JUST SAID IS ONE OF THREE THINGS — say which in "message", and handle it that way:
+- "${tasted ? 'report' : 'prediction'}": ${tasted ? 'what happened when they made it — handle it as above' : 'how they expect it to taste or turn out — handle it as above, with "verdict" agree or disagree'}.
+- "question": they're asking how something would work or compare ("how would X do instead of Y?"). Answer it plainly. There's no claim of theirs to be right or wrong about${tasted ? '' : ', so "verdict" is null'}. "slots" holds a step only if your answer recommends changing it.
+- "decision": they're telling you what they want to do ("let's use it", "swap X for Y"). It's their drink: go along with it, and say so plainly only if it would actually break the drink${tasted ? '' : '. "verdict" is null'}. "slots": the step it changes.
 
 ${buildTemplateContext(walk.template, walk.modifiers || {})}
 
@@ -3917,14 +3943,21 @@ THE STEPS IT WAS BUILT FROM (refer to these numbers):
 ${describeWalkSteps(walk)}
 
 Reply ONLY with JSON, no markdown fences:
-{${tasted ? '' : '"assessment": "the balance worked out from the amounts — max 25 words", "verdict": "agree | disagree", '}"reply": "max 2 sentences", "slots": [{"step": 1, "kind": "ingredient | amount", "reason": "max 20 words — what this step has to do with it", "change": null}]}
-"slots": the steps responsible${tasted ? '' : ' — only when you agree; empty when you disagree'}.
+{"message": "${tasted ? 'report' : 'prediction'} | question | decision", ${tasted ? '' : '"assessment": "the balance worked out from the amounts — max 25 words", "verdict": "agree | disagree, or null unless message is prediction", '}"reply": "max 2 sentences", "slots": [{"step": 1, "kind": "ingredient | amount", "reason": "max 20 words — what this step has to do with it", "change": null}]}
+"slots": the steps responsible${tasted ? '' : ' — for a prediction, only when you agree; empty when you disagree'}.
 "change" (kind "ingredient" only): the specific replacement for that step — [{"name": "...", "kind": "bottle | staple"}] — but ONLY when this conversation has actually settled on one: they named it and you agree, or you named it in an earlier reply and they have since accepted it. A replacement you are suggesting for the first time in THIS reply is not settled — name it in "reply" and leave "change" null; they can take it up in their answer. Also null when it's still open, when it's about how much, or when they pushed back. A bottle is named exactly as the BAR INVENTORY lists it; a staple as the staple itself ("demerara syrup"), not its pantry ingredient.`
-  const r = await callClaudeStream({ model: MODEL, max_tokens: CONSULT_MAX_TOKENS, system: [walkInventoryBlock(inventoryText), { type: 'text', text: system }], messages: toApiMessages(messages) }, { signal })
+  const r = await callClaudeStream({ model: MODEL, max_tokens: CONSULT_MAX_TOKENS, system: [walkInventoryBlock(inventoryText), { type: 'text', text: system }], messages: toApiMessages(messages), output_config: { format: { type: 'json_schema', schema: consultSchema(tasted) } } }, { signal })
   const data = extractJSON(r.text)
   if (!data?.reply) throw new Error('That didn’t come back.')
-  const verdict = tasted ? null : (data.verdict === 'disagree' ? 'disagree' : 'agree')
-  const slots = verdict === 'disagree' ? [] : normalizeWalkFlags(data.slots, walk)
+  // S35: only a literal agree/disagree on a prediction is a verdict. It used
+  // to be `=== 'disagree' ? 'disagree' : 'agree'`, so a missing verdict — or
+  // one on a question, which has no claim to agree with — rendered as "I
+  // think you're right": the failure mode of an honest-pushback feature was
+  // silent agreement. Anything unrecognised now gets no label and no flags.
+  const message = [tasted ? 'report' : 'prediction', 'question', 'decision'].includes(data.message) ? data.message : null
+  const verdict = !tasted && message === 'prediction' && (data.verdict === 'agree' || data.verdict === 'disagree') ? data.verdict : null
+  const flagsAllowed = message === 'question' || message === 'decision' || message === 'report' || (message === 'prediction' && verdict === 'agree')
+  const slots = flagsAllowed ? normalizeWalkFlags(data.slots, walk) : []
   // Session 35: a settled replacement rides on its slot. Code-side backstop
   // for "settled": every part of the change must already have been named
   // earlier in the conversation — something first proposed in this very
@@ -3942,7 +3975,8 @@ Reply ONLY with JSON, no markdown fences:
     else dropped.push(change.map(x => x.name).join(' + '))
   }
   if (DIAG_ON && dropped.length) console.log(`[DIAG:consult-change-dropped] not named earlier in the conversation: ${dropped.join('; ')}`)
-  return { reply: data.reply, verdict, slots, usage: walkUsage(tasted ? 'tasting diagnosis' : 'prediction', r) }
+  if (DIAG_ON && !message) console.log(`[DIAG:consult-message-unrecognised] ${JSON.stringify(data.message)} verdict=${JSON.stringify(data.verdict)}`)
+  return { reply: data.reply, verdict, message, slots, usage: walkUsage(tasted ? 'tasting diagnosis' : 'prediction', r) }
 }
 
 // ─── Shared small components ──────────────────────────────────────────────────
@@ -7172,7 +7206,7 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
     const f = latestRef.current.walk.steps[index]?.flag
     if (!f?.change?.length) return
     setTimeout(() => changeBoxRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50)
-    await changeDecision(index, { via: 'consult', ingredients: f.change, reason: f.reason, source: f.source, consult_at: f.at })
+    await changeDecision(index, { via: 'consult', ingredients: f.change, reason: f.reason, source: f.source, ...(f.message ? { message: f.message } : {}), consult_at: f.at })
   }
 
   // "Keep <choice>": the user overrules a flag. Nothing else about the step changes.
@@ -7197,15 +7231,15 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
     setConsult({ messages, loading: true, error: null, tasted }); setConsultText('')
     try {
       const res = await consultOnCreation(latestRef.current.walk, r, messages, inventoryText, { tasted, signal: freshSignal('consult') })
-      const withReply = [...messages, { role: 'assistant', content: JSON.stringify({ verdict: res.verdict, reply: res.reply }), display: res.reply, verdict: res.verdict }]
+      const withReply = [...messages, { role: 'assistant', content: JSON.stringify({ message: res.message, verdict: res.verdict, reply: res.reply }), display: res.reply, verdict: res.verdict, message: res.message }]
       const cur = latestRef.current.walk
       const at = new Date().toISOString()
       const flagged = new Map(res.slots.map(x => [x.index, x]))
-      const steps = cur.steps.map((s, i) => flagged.has(i) ? { ...s, flag: { source: tasted ? 'tasting' : 'prediction', reason: flagged.get(i).reason, kind: flagged.get(i).kind, at, ...(flagged.get(i).change ? { change: flagged.get(i).change } : {}) } } : s)
+      const steps = cur.steps.map((s, i) => flagged.has(i) ? { ...s, flag: { source: tasted ? 'tasting' : 'prediction', message: res.message, reason: flagged.get(i).reason, kind: flagged.get(i).kind, at, ...(flagged.get(i).change ? { change: flagged.get(i).change } : {}) } } : s)
       const entry = {
         at, tasted, recipe_name: r.display_name || r.recipe_name, recipe_version: (cur.previous_recipes || []).length,
         recipe_lines: (r.recipe || []).map(x => `${x.amount} ${x.ingredient}`),
-        messages: withReply.map(m => ({ role: m.role, content: m.display ?? m.content, ...(m.verdict ? { verdict: m.verdict } : {}) })),
+        messages: withReply.map(m => ({ role: m.role, content: m.display ?? m.content, ...(m.verdict ? { verdict: m.verdict } : {}), ...(m.message ? { message: m.message } : {}) })),
         slots: res.slots.map(x => ({ step: x.index, kind: x.kind, reason: x.reason, ...(x.change ? { change: x.change } : {}) })),
       }
       // One entry per conversation: a follow-up replaces its own first entry.
@@ -7288,6 +7322,16 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
   // Session 31: anything that would interrupt a call in flight blocks a change.
   const locked = !!busy || conv.loading || consult.loading
   const FLAG_SOURCE = { change: 'After your change', tasting: 'From your tasting', prediction: 'From your concern' }
+  // S35: a disabled control says why. One reason for everything locked by a
+  // call in flight, one for everything locked by an open step.
+  const openRole = editing != null ? WALK_ROLE_TITLES[walk.steps[editing]?.role]?.toLowerCase() : null
+  const lockReason = busy === 'step' ? 'Options are still coming in.' : busy === 'reeval' ? 'Re-checking the rest of the build.' : busy === 'finishing' ? 'Finishing the drink.' : busy === 'starting' ? 'Starting up.'
+    : conv.loading ? 'Your proposal is being weighed.' : consult.loading ? 'Still answering you below.' : null
+  const editReason = openRole ? `The ${openRole} step is open — pick there, or leave it as is.` : null
+  const blockedBy = (allowOpenStep = null) => lockReason || (editing != null && editing !== allowOpenStep ? editReason : null)
+  const whyNote = (text) => text && <div style={{ fontSize: 12, color: C.textFaint, marginTop: 4 }}>{text}</div>
+  const goToOpenStep = () => stepRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  const flagLabel = f => f.source === 'change' ? FLAG_SOURCE.change : f.message === 'question' ? 'From your question' : f.message === 'decision' ? 'Your call' : FLAG_SOURCE[f.source] || 'Flagged'
   const flaggedCount = walk.steps.filter(s => s.choice && s.flag).length
   const smallBtn = (active) => ({ background: 'none', border: `1px solid ${active ? C.gold : C.border}`, borderRadius: 14, color: active ? C.gold : C.textMuted, fontSize: 11, fontWeight: 600, padding: '3px 10px', cursor: locked ? 'default' : 'pointer', opacity: locked ? 0.5 : 1 })
 
@@ -7302,29 +7346,34 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
         <div key={i} style={{ marginBottom: 8, ...(editing === i ? { background: C.gold + '10', borderRadius: 8, padding: '4px 8px', marginLeft: -8 } : {}) }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.07em', textTransform: 'uppercase', color: C.textFaint }}>{WALK_ROLE_TITLES[s.role]}</div>
-            {editing !== i && <button disabled={locked || editing != null} onClick={() => openEdit(i)} style={{ ...navLink(locked || editing != null), color: s.flag ? C.gold : C.textMuted }}>Reopen ↓</button>}
+            {editing !== i && <button disabled={!!blockedBy()} title={blockedBy() || undefined} onClick={() => openEdit(i)} style={{ ...navLink(!!blockedBy()), color: s.flag ? C.gold : C.textMuted }}>Reopen ↓</button>}
           </div>
           <div style={{ fontSize: 14, color: s.choice.via === 'skip' ? C.textFaint : C.text }}>
             {s.choice.via === 'skip' ? 'Skipped' : s.choice.ingredients.map(x => x.name).join(' + ')}
             {s.choice.via === 'proposal' && <span style={{ fontSize: 11, color: C.textFaint, marginLeft: 6 }}>your call{s.choice.verdict === 'clashes' ? ' — over my objection' : ''}</span>}
-            {s.choice.via === 'consult' && <span style={{ fontSize: 11, color: C.textFaint, marginLeft: 6 }}>agreed {s.choice.source === 'tasting' ? 'after your tasting' : 'from your concern'}</span>}
+            {s.choice.via === 'consult' && <span style={{ fontSize: 11, color: C.textFaint, marginLeft: 6 }}>{s.choice.message === 'decision' ? 'your call' : s.choice.source === 'tasting' ? 'agreed after your tasting' : s.choice.message === 'question' ? 'agreed after your question' : 'agreed from your concern'}</span>}
           </div>
           {s.flag && (
             <div style={{ background: C.amber + '12', border: `1px solid ${C.amber}44`, borderRadius: 8, padding: '8px 10px', marginTop: 6 }}>
               <div style={{ fontSize: 13, color: C.amber, lineHeight: 1.45 }}>
-                <b>{FLAG_SOURCE[s.flag.source] || 'Flagged'}:</b> {s.flag.reason}{s.flag.kind === 'amount' ? ' (how much, not what — re-finishing resets the amounts)' : ''}
+                <b>{flagLabel(s.flag)}:</b> {s.flag.reason}{s.flag.kind === 'amount' ? ' (how much, not what — re-finishing resets the amounts)' : ''}
               </div>
               {editing !== i && (
                 <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
-                  {s.flag.change?.length > 0 && <button disabled={locked || editing != null} onClick={() => applyAgreedChange(i)} style={actionBtn(locked || editing != null)}>Use {s.flag.change.map(x => x.name).join(' + ')} instead</button>}
+                  {/* Applying the agreed change is allowed while THIS step is open —
+                      it's the same decision as picking it there, and closes the step. */}
+                  {s.flag.change?.length > 0 && <button disabled={!!blockedBy(i)} title={blockedBy(i) || undefined} onClick={() => applyAgreedChange(i)} style={actionBtn(!!blockedBy(i))}>Use {s.flag.change.map(x => x.name).join(' + ')} instead</button>}
                   {/* Reopening is the row's own link just above; the flag box holds only actions. */}
-                  <button disabled={locked} onClick={() => dismissFlag(i)} style={actionBtn(locked, true)}>{s.choice.via === 'skip' ? 'Keep it skipped' : `Keep ${walkChoiceLabel(s.choice)}`}</button>
+                  <button disabled={locked} title={lockReason || undefined} onClick={() => dismissFlag(i)} style={actionBtn(locked, true)}>{s.choice.via === 'skip' ? 'Keep it skipped' : `Keep ${walkChoiceLabel(s.choice)}`}</button>
                 </div>
               )}
             </div>
           )}
         </div>
       ))}
+      {/* Why the links above are dimmed. While the forward walk streams a
+          step, its own "Thinking it through" line already says so. */}
+      {(editing != null || busy !== 'step') && whyNote(blockedBy())}
     </div>
   )
 
@@ -7360,7 +7409,7 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
         {editing === index && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
             <div style={{ fontSize: 13, color: C.textMuted }}>Now: <b style={{ color: C.text }}>{walkChoiceLabel(step.choice)}</b>. Pick another and the rest of the build is kept and re-checked against it.</div>
-            <button disabled={busy === 'step' || conv.loading} onClick={cancelEdit} style={{ ...navLink(busy === 'step' || conv.loading), color: C.textMuted, flexShrink: 0 }}>Leave as is</button>
+            <button disabled={busy === 'step' || conv.loading} title={busy === 'step' || conv.loading ? lockReason : undefined} onClick={cancelEdit} style={{ ...navLink(busy === 'step' || conv.loading), color: C.textMuted, flexShrink: 0 }}>Leave as is</button>
           </div>
         )}
         {step.preset.length > 0 && <div style={{ fontSize: 13, color: C.gold, marginBottom: 6 }}>{step.preset.join(' + ')} — what you started from</div>}
@@ -7449,10 +7498,11 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
           <div style={{ fontSize: 14, color: C.text, lineHeight: 1.5, marginBottom: 8 }}>
             The build has changed since this drink was finished — the recipe below is the earlier version.{flaggedCount > 0 ? ` ${flaggedCount === 1 ? 'One step is' : `${flaggedCount} steps are`} still flagged; you can change ${flaggedCount === 1 ? 'it' : 'them'} first, or update now.` : ''}
           </div>
-          <button disabled={locked || editing != null} onClick={() => runFinish(latestRef.current.walk)}
-            style={{ background: C.gold, border: `1px solid ${C.gold}`, borderRadius: 8, color: '#0f0f0f', fontSize: 13, fontWeight: 700, padding: '8px 14px', cursor: 'pointer', opacity: locked || editing != null ? 0.5 : 1 }}>
+          <button disabled={!!blockedBy()} title={blockedBy() || undefined} onClick={() => runFinish(latestRef.current.walk)}
+            style={{ background: C.gold, border: `1px solid ${C.gold}`, borderRadius: 8, color: '#0f0f0f', fontSize: 13, fontWeight: 700, padding: '8px 14px', cursor: 'pointer', opacity: blockedBy() ? 0.5 : 1 }}>
             Update the drink
           </button>
+          {whyNote(blockedBy())}
         </div>
       )}
       {recipe && (
@@ -7518,11 +7568,14 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
             {here.map((m, i) => (
               <div key={i} style={{ display: 'flex', justifyContent: m.role === 'user' ? 'flex-end' : 'flex-start', marginBottom: 6 }}>
                 <div style={{ maxWidth: '85%', background: m.role === 'user' ? C.gold + '22' : C.bg, border: `1px solid ${m.role === 'user' ? C.gold + '44' : C.border}`, borderRadius: m.role === 'user' ? '10px 10px 2px 10px' : '10px 10px 10px 2px', padding: '8px 12px', fontSize: 14, color: C.text, lineHeight: 1.5 }}>
-                  {m.role === 'assistant' && (
-                    <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase', color: tasted ? C.gold : m.verdict === 'disagree' ? C.amber : C.green, marginBottom: 3 }}>
-                      {tasted ? 'From your tasting' : m.verdict === 'disagree' ? 'I don’t think so' : 'I think you’re right'}
-                    </div>
-                  )}
+                  {/* S35: a label only where there's something to label — a tasting
+                      report, or a prediction with a literal verdict. A question or a
+                      decision has no claim to agree with, so it gets none. */}
+                  {m.role === 'assistant' && (() => {
+                    const label = tasted ? (m.message === 'report' ? ['From your tasting', C.gold] : null)
+                      : m.verdict === 'disagree' ? ['I don’t think so', C.amber] : m.verdict === 'agree' ? ['I think you’re right', C.green] : null
+                    return label && <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase', color: label[1], marginBottom: 3 }}>{label[0]}</div>
+                  })()}
                   {m.display ?? m.content}
                 </div>
               </div>
@@ -7533,20 +7586,37 @@ function CreationWalk({ seeds, seedLabels, template, modifiers, resume, inventor
                 {lastSlots.filter(x => x.kind !== 'amount').map(x => {
                   const role = WALK_ROLE_TITLES[walk.steps[x.step]?.role]?.toLowerCase()
                   const change = pendingChange(x)
-                  const off = locked || editing != null
+                  // The agreed change may be applied while its own step is open
+                  // (same decision; it closes the step). Reopening an already
+                  // open step just takes you to it.
+                  const applyWhy = blockedBy(x.step)
+                  const isOpen = editing === x.step
+                  const reopenWhy = isOpen ? null : blockedBy()
                   return (
                     <div key={x.step} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
-                      {change && <button disabled={off} onClick={() => applyAgreedChange(x.step)} style={actionBtn(off)}>Use {change.map(c => c.name).join(' + ')} for the {role}</button>}
-                      <button disabled={off} onClick={() => openEdit(x.step)} style={navLink(off)}>Reopen {role} ↑</button>
+                      {change && <button disabled={!!applyWhy} title={applyWhy || undefined} onClick={() => applyAgreedChange(x.step)} style={actionBtn(!!applyWhy)}>Use {change.map(c => c.name).join(' + ')} for the {role}</button>}
+                      {isOpen
+                        ? <button onClick={goToOpenStep} style={navLink(false)}>The {role} step is open ↑</button>
+                        : <button disabled={!!reopenWhy} title={reopenWhy || undefined} onClick={() => openEdit(x.step)} style={navLink(!!reopenWhy)}>Reopen {role} ↑</button>}
                     </div>
                   )
                 })}
+                {/* A DIFFERENT step open above blocks these — say which, and
+                    offer the two ways out rather than leaving them dimmed. */}
+                {editing != null && !lastSlots.some(x => x.step === editing) && (
+                  <div style={{ fontSize: 12, color: C.textFaint, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span>The {openRole} step is open above.</span>
+                    <button onClick={goToOpenStep} style={navLink(false)}>Go to it ↑</button>
+                    <button disabled={busy === 'step' || conv.loading} title={busy === 'step' || conv.loading ? lockReason : undefined} onClick={cancelEdit} style={{ ...navLink(busy === 'step' || conv.loading), color: C.textMuted }}>Leave it as is</button>
+                  </div>
+                )}
+                {editing == null && lockReason && whyNote(lockReason)}
                 {/* All about how much: re-finishing answers it. Mixed with a
                     what-change, that change's own "Update the drink" banner
                     re-finishes afterwards, with this concern in view. */}
                 {amountOnly && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <button disabled={locked || editing != null} onClick={() => runFinish(latestRef.current.walk)} style={actionBtn(locked || editing != null)}>Update the drink</button>
+                    <button disabled={!!blockedBy()} title={blockedBy() || undefined} onClick={() => runFinish(latestRef.current.walk)} style={actionBtn(!!blockedBy())}>Update the drink</button>
                     <span style={{ fontSize: 12, color: C.textFaint }}>It’s how much, not what — this sets the amounts again.</span>
                   </div>
                 )}
