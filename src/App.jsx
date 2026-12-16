@@ -5701,6 +5701,15 @@ function ToMakeCard({ item, onRemove, onView, onUpdateName }) {
 // reporting its own sources isn't. A new call, so it uses structured outputs
 // from the start rather than being converted later.
 // Sonnet 5.5: $2 / $10 per million tokens in / out.
+//
+// KNOWN INCONSISTENCY (S36, logged and deliberately not chased): with the
+// "would you tell them" test, the rule isn't coherent about modifiers.
+// Timberline (gin, blanc vermouth, ¼ oz Braulio) dropped out of "martini"
+// (5/5 to 1/5), while the White Negroni drinks, with more bitter modifier,
+// still come back. One general fix ("judge the base build, not every
+// modifier") measurably hurt (Timberline 2/5, Beatriz 3/5, Obituario 4/5),
+// so it was reverted. Revisit only if it shows up in use. The find box
+// still finds Timberline by name, "braulio" or "vermouth".
 const SAVED_SEARCH_MAX_TOKENS = 800
 function savedSearchLines(items) {
   return items.map((it, i) => `${i + 1}. ${it.recipeName}${it.glassType ? ` (${it.glassType})` : ''} — ${(it.recipe || []).map(x => `${x.amount || ''} ${x.ingredient || ''}`.trim()).join('; ')}`).join('\n')
@@ -5721,7 +5730,11 @@ ${savedSearchLines(items)}
 
 They're looking for: "${query}"
 
-Return every recipe that genuinely fits, best fit first, at most 15. Judge from what's in each drink and how it's built, not only its name: "something like a Martini" means a stirred drink of a spirit with an aromatized or fortified wine, so a Vesper counts and a Manhattan or a sour doesn't. If nothing fits, return an empty list. Don't stretch to fill it.
+Judge from what's in each drink and how it's built, not only its name: "something like a Martini" means a stirred drink of a spirit with an aromatized or fortified wine, so a Vesper counts and a Manhattan or a sour doesn't.
+
+The test for each recipe: if they made it tonight because of your answer, would you tell them it's what they asked for? Include it only if yes. Sharing a flavour, a season or a mood with the request doesn't make a drink a match. "A hot drink" means one served hot, so a cold drink with warm spices fails. An empty list is a good answer when nothing passes: it tells them to look elsewhere, and a list of near-misses wastes their evening.
+
+Return the recipes that pass, best fit first, at most 15.
 "why": at most 12 words, naming what in THIS recipe makes it fit.`
   const t0 = performance.now()
   const r = await callClaudeStream({ model: MODEL, max_tokens: SAVED_SEARCH_MAX_TOKENS, messages: [{ role: 'user', content: prompt }], output_config: { format: { type: 'json_schema', schema } } }, { signal, label: 'saved-search' })
