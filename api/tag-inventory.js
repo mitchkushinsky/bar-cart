@@ -13,7 +13,7 @@ function extractJSONArray(text) {
   if (fenced) try { const v = JSON.parse(fenced[1]); if (Array.isArray(v)) return v } catch { /* fall through */ }
   const arr = t.match(/\[[\s\S]*\]/)
   if (arr) try { return JSON.parse(arr[0]) } catch { /* fall through */ }
-  throw new Error('Could not parse JSON array from Claude response')
+  throw new Error('Could not read that response as a list')
 }
 
 export default async function handler(req, res) {
@@ -120,12 +120,12 @@ Return ONLY a valid JSON array with no markdown fences, exactly one object per b
 
     if (!claudeRes.ok) {
       const errBody = await claudeRes.text()
-      throw new Error(`Claude API error: ${claudeRes.status} - ${errBody}`)
+      throw new Error(`API error: ${claudeRes.status} - ${errBody}`)
     }
 
     const claudeData = await claudeRes.json()
     const textBlock = (claudeData.content || []).filter(b => b.type === 'text').pop()
-    if (!textBlock) throw new Error('No text content in Claude response')
+    if (!textBlock) throw new Error('That response came back empty')
 
     const parsed = extractJSONArray(textBlock.text)
 

@@ -1501,7 +1501,7 @@ async function callClaude(body, opts = {}) {
   const meta = { label: opts.label, stop: data.stop_reason, out: data.usage?.output_tokens, max: body.max_tokens }
   if (!textBlock) {
     logParse('fail', meta, '')
-    const err = new Error('No text content in Claude response')
+    const err = new Error('That response came back empty — please try again.')
     err.code = 'parse_failed'
     throw err
   }
@@ -5875,13 +5875,13 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
         {findText.trim() && !ask && currentList.length > 0 && (
           <button onClick={runAsk}
             style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', marginTop: 8, background: C.violet + '14', border: `1px dashed ${C.violet}66`, borderRadius: 8, color: C.violet, fontSize: 13, fontWeight: 600, padding: '8px 12px', cursor: 'pointer', textAlign: 'left' }}>
-            <span>✦ Ask Claude for drinks like “{findText.trim()}”</span>
+            <span>✦ Ask Bar Cart for drinks like “{findText.trim()}”</span>
             <span style={{ marginLeft: 'auto', fontSize: 11, fontWeight: 400, color: C.textFaint, whiteSpace: 'nowrap' }}>a few seconds · about {formatCents(estimateSavedSearchCents(currentList))}</span>
           </button>
         )}
         {ask && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, fontSize: 12, color: C.violet }}>
-            <span style={{ fontWeight: 700 }}>✦ {ask.loading ? `Asking Claude about “${ask.query}”…` : ask.error ? 'Claude’s search failed' : `Claude’s picks for “${ask.query}”: ${ask.matches.length} of ${currentList.length}`}</span>
+            <span style={{ fontWeight: 700 }}>✦ {ask.loading ? `Bar Cart is looking for “${ask.query}”…` : ask.error ? 'Bar Cart’s search failed' : `Bar Cart’s picks for “${ask.query}”: ${ask.matches.length} of ${currentList.length}`}</span>
             {!ask.loading && !ask.error && <span style={{ color: C.textFaint }}>{ask.seconds}s · {formatCents(ask.cents)}</span>}
             <button onClick={clearAsk} style={{ marginLeft: 'auto', background: 'none', border: 'none', color: C.textMuted, fontSize: 12, cursor: 'pointer', padding: 0 }}>{ask.loading ? 'Cancel' : 'Back to the list'}</button>
           </div>
@@ -5922,7 +5922,7 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
       {ask ? (
         ask.loading ? null
         : ask.error ? <p style={{ color: C.textMuted, fontSize: 14 }}>{ask.error} <button onClick={runAsk} style={{ background: 'none', border: 'none', color: C.violet, fontSize: 14, cursor: 'pointer', padding: 0 }}>Try again</button></p>
-        : ask.matches.length === 0 ? <p style={{ color: C.textMuted, fontSize: 14 }}>Claude found nothing in {savedSubTab === 'ondeck' ? 'On Deck' : 'Favorites'} that fits “{ask.query}”.</p>
+        : ask.matches.length === 0 ? <p style={{ color: C.textMuted, fontSize: 14 }}>Bar Cart found nothing in {savedSubTab === 'ondeck' ? 'On Deck' : 'Favorites'} that fits “{ask.query}”.</p>
         : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             {ask.matches.map(({ item, why }) => (
