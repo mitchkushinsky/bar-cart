@@ -5691,9 +5691,26 @@ function ToMakeCard({ item, onRemove, onView, onUpdateName }) {
 
 const SOURCE_OPTIONS = ['All', 'Recipe Screenshot', 'Bar Menu', 'Cocktail Name', 'Exploration']
 
+// S36: the Saved list's instant find box. No model call: every typed word
+// must start a word somewhere in the recipe's name or its ingredients
+// (accent- and case-insensitive), so "lill" finds Lillet and "vesper" finds
+// the Vesper. A prefix match, not a substring one, so "gin" doesn't light up
+// every "imagine" — though it still finds "ginger", which is fine for a find box.
+function savedSearchWords(item) {
+  const ings = [...(item.recipe || []).map(x => x?.ingredient), ...(item.ingredients || []).map(x => typeof x === 'string' ? x : x?.name || x?.ingredient)]
+  return normalizeForMatch([item.recipeName, ...ings].filter(Boolean).join(' ')).split(/[^a-z0-9]+/).filter(Boolean)
+}
+function matchesSavedSearch(item, query) {
+  const terms = normalizeForMatch(query).split(/[^a-z0-9]+/).filter(Boolean)
+  if (terms.length === 0) return true
+  const words = savedSearchWords(item)
+  return terms.every(t => words.some(w => w.startsWith(t)))
+}
+
 function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveToMake, onRemoveFavorite, onViewToMake, onViewFavorite, onUpdateNote, onUpdateToMakeName, onUpdateFavoriteName, pendingFavoriteRemoval, onUndoFavoriteRemoval, pendingToMakeRemoval, onUndoToMakeRemoval }) {
   const [sourceFilter, setSourceFilter] = useState('All')
   const [ingredientFilter, setIngredientFilter] = useState(null)
+  const [findText, setFindText] = useState('')
 
   const SUB_TABS = [
     { id: 'ondeck',   label: 'On Deck',   count: toMake.length,    color: C.blue },
@@ -5710,6 +5727,7 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
   if (sourceFilter === 'Exploration' && ingredientFilter) {
     filteredList = filteredList.filter(i => (i.primaryIngredients || []).some(p => p.trim().toLowerCase() === ingredientFilter))
   }
+  if (findText.trim()) filteredList = filteredList.filter(i => matchesSavedSearch(i, findText))
 
   // Session 13, Change 3: dedupe case-insensitively and show one consistent,
   // title-cased label per ingredient — "fig syrup" and "Fig Syrup" used to
@@ -5727,6 +5745,7 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
   const emptyMsg = currentList.length === 0
     ? savedSubTab === 'ondeck' ? 'No recipes on deck yet. Analyze a recipe and tap 🍹 On Deck.'
       : 'No saved favorites yet. Analyze a recipe and tap ♡ Save to Favorites.'
+    : findText.trim() ? `Nothing in ${savedSubTab === 'ondeck' ? 'On Deck' : 'Favorites'} has “${findText.trim()}” in its name or ingredients.`
     : 'No items match the current filter.'
 
   return (
@@ -5757,7 +5776,7 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
         {SUB_TABS.map(({ id, label, count, color }) => {
           const active = savedSubTab === id
           return (
-            <button key={id} onClick={() => { setSavedSubTab(id); setSourceFilter('All'); setIngredientFilter(null) }}
+            <button key={id} onClick={() => { setSavedSubTab(id); setSourceFilter('All'); setIngredientFilter(null); setFindText('') }}
               style={{ flex: 1, background: 'none', border: 'none', borderBottom: active ? `2px solid ${color}` : '2px solid transparent', color: active ? color : C.textMuted, fontSize: 13, fontWeight: active ? 600 : 400, padding: '10px 4px', cursor: 'pointer', marginBottom: -1, transition: 'color 0.15s', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}>
               {label}
               <span style={{ fontSize: 10, fontWeight: 700, background: color + '33', color, borderRadius: 10, padding: '1px 5px' }}>
@@ -5766,6 +5785,14 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
             </button>
           )
         })}
+      </div>
+
+      {/* Find box — instant, local, free. */}
+      <div style={{ position: 'relative', marginBottom: 10 }}>
+        <input type="search" value={findText} onChange={e => setFindText(e.target.value)}
+          placeholder="Find by name or ingredient…" aria-label="Find by name or ingredient"
+          style={{ width: '100%', boxSizing: 'border-box', background: C.surface, border: `1px solid ${C.border}`, borderRadius: 8, color: C.text, fontSize: 14, padding: '9px 12px' }} />
+        {findText.trim() && <div style={{ fontSize: 11, color: C.textFaint, marginTop: 4 }}>{filteredList.length} of {currentList.length}</div>}
       </div>
 
       {/* Source filter */}
