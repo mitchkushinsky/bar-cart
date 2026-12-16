@@ -11631,7 +11631,7 @@ export default function App() {
   const viewToMake = (item) => {
     sourceScrollRef.current = window.scrollY
     setError(null); setFeedbackNote(null); setPendingReplace(null)
-    setResult({ recipe_name: item.recipeName, summary: item.summary, recipe: item.recipe, instructions: item.instructions, ingredients: item.ingredients, variations: item.variations, glass_type: item.glassType, origin: item.origin, origin_flag: item.originFlag, difficulty: item.difficulty, source: item.source, creator: item.creator, bar: item.bar, year: item.year, attributionSource: item.attributionSource, attributionUserSupplied: item.attributionUserSupplied, parentRecipe: item.parentRecipe, replacements: item.replacements, nameUserSupplied: item.nameUserSupplied, toMakeId: item.id, favoriteId: null })
+    setResult({ recipe_name: item.recipeName, summary: item.summary, recipe: item.recipe, instructions: item.instructions, ingredients: item.ingredients, variations: item.variations, glass_type: item.glassType, origin: item.origin, origin_flag: item.originFlag, difficulty: item.difficulty, source: item.source, creator: item.creator, bar: item.bar, year: item.year, attributionSource: item.attributionSource, attributionUserSupplied: item.attributionUserSupplied, parentRecipe: item.parentRecipe, replacements: item.replacements, nameUserSupplied: item.nameUserSupplied, primaryIngredients: item.primaryIngredients || [], toMakeId: item.id, favoriteId: null })
     setResultSource('ondeck')
     setScreen('detail')
   }
@@ -11639,7 +11639,7 @@ export default function App() {
   const viewFavorite = (fav) => {
     sourceScrollRef.current = window.scrollY
     setError(null); setFeedbackNote(null); setPendingReplace(null)
-    setResult({ recipe_name: fav.recipeName, summary: fav.summary, recipe: fav.recipe, instructions: fav.instructions, ingredients: fav.ingredients, variations: fav.variations, glass_type: fav.glassType, origin: fav.origin, origin_flag: fav.originFlag, difficulty: fav.difficulty, source: fav.source, creator: fav.creator, bar: fav.bar, year: fav.year, attributionSource: fav.attributionSource, attributionUserSupplied: fav.attributionUserSupplied, parentRecipe: fav.parentRecipe, replacements: fav.replacements, nameUserSupplied: fav.nameUserSupplied, favoriteId: fav.id, toMakeId: null })
+    setResult({ recipe_name: fav.recipeName, summary: fav.summary, recipe: fav.recipe, instructions: fav.instructions, ingredients: fav.ingredients, variations: fav.variations, glass_type: fav.glassType, origin: fav.origin, origin_flag: fav.originFlag, difficulty: fav.difficulty, source: fav.source, creator: fav.creator, bar: fav.bar, year: fav.year, attributionSource: fav.attributionSource, attributionUserSupplied: fav.attributionUserSupplied, parentRecipe: fav.parentRecipe, replacements: fav.replacements, nameUserSupplied: fav.nameUserSupplied, primaryIngredients: fav.primaryIngredients || [], favoriteId: fav.id, toMakeId: null })
     setResultSource('favorites')
     setScreen('detail')
   }
@@ -11850,6 +11850,9 @@ Otherwise, revise your response accordingly and return the same JSON structure, 
       let protectedRevised = result?.attributionUserSupplied
         ? { ...revised, creator: result.creator, bar: result.bar, year: result.year, attributionSource: result.attributionSource, attributionUserSupplied: true }
         : revised
+      // S36: an exploration's seed ingredients are provenance, not recipe
+      // content, so an Adjust keeps them whatever the model echoes back.
+      if (result?.primaryIngredients?.length) protectedRevised = { ...protectedRevised, primaryIngredients: result.primaryIngredients }
 
       if (isSaved) {
         // Session 16, Change 3: name handling for a saved recipe is decided
@@ -12297,7 +12300,7 @@ Otherwise, revise your response accordingly and return the same JSON structure, 
             inventory={inventory}
             inventoryTags={inventoryTags}
             onSaveFavorite={async res => {
-              const newId = await saveFavorite(res, { source: res.source || analysisModeSource, origin: res.origin, originFlag: res.origin_flag, difficulty: res.difficulty, creator: res.creator, bar: res.bar, year: res.year, attributionSource: res.attributionSource, attributionUserSupplied: res.attributionUserSupplied, parentRecipe: res.parentRecipe, replacements: res.replacements, nameUserSupplied: res.nameUserSupplied })
+              const newId = await saveFavorite(res, { source: res.source || analysisModeSource, primaryIngredients: res.primaryIngredients || [], origin: res.origin, originFlag: res.origin_flag, difficulty: res.difficulty, creator: res.creator, bar: res.bar, year: res.year, attributionSource: res.attributionSource, attributionUserSupplied: res.attributionUserSupplied, parentRecipe: res.parentRecipe, replacements: res.replacements, nameUserSupplied: res.nameUserSupplied })
               setResult(prev => prev ? { ...prev, favoriteId: newId } : prev)
               // Session 18, Change 1: On Deck and Favorites are mutually
               // exclusive — promoting a recipe to Favorites retires it from
@@ -12338,7 +12341,7 @@ Otherwise, revise your response accordingly and return the same JSON structure, 
             }}
             toMake={toMake}
             onSaveToMake={async res => {
-              const newId = await saveToMake(res, { source: res.source || analysisModeSource, origin: res.origin, originFlag: res.origin_flag, difficulty: res.difficulty, creator: res.creator, bar: res.bar, year: res.year, attributionSource: res.attributionSource, attributionUserSupplied: res.attributionUserSupplied, parentRecipe: res.parentRecipe, replacements: res.replacements, nameUserSupplied: res.nameUserSupplied })
+              const newId = await saveToMake(res, { source: res.source || analysisModeSource, primaryIngredients: res.primaryIngredients || [], origin: res.origin, originFlag: res.origin_flag, difficulty: res.difficulty, creator: res.creator, bar: res.bar, year: res.year, attributionSource: res.attributionSource, attributionUserSupplied: res.attributionUserSupplied, parentRecipe: res.parentRecipe, replacements: res.replacements, nameUserSupplied: res.nameUserSupplied })
               setResult(prev => prev ? { ...prev, toMakeId: newId } : prev)
             }}
             // Session 19, Change 2: to_make's own version of the Favorites
