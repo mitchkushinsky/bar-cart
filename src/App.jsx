@@ -202,6 +202,10 @@ const C = {
   // gets its own louder, more saturated red rather than reusing C.red globally.
   missing: '#ff4d4d',
   blue: '#5090d8',
+  // S36: only for actions that call Claude from a place that's otherwise
+  // local (the Saved search), so a paid, slower action never looks like
+  // the free one beside it.
+  violet: '#a58cf0',
   text: '#f0ede8',
   textMuted: '#888',
   textFaint: '#555',
@@ -5689,6 +5693,46 @@ function ToMakeCard({ item, onRemove, onView, onUpdateName }) {
 
 // ─── Saved Screen ─────────────────────────────────────────────────────────────
 
+// S36: "something like a Martini" over the user's saved recipes. The find
+// box only matches words; this asks Claude, which reads the builds, so a
+// Vesper or an Obituario counts as Martini-shaped and a Manhattan doesn't.
+// It only RANKS rows the user already has, and their ingredients are on
+// screen to check it against. That's why it's allowed where a model
+// reporting its own sources isn't. A new call, so it uses structured outputs
+// from the start rather than being converted later.
+// Sonnet 5.5: $2 / $10 per million tokens in / out.
+const SAVED_SEARCH_MAX_TOKENS = 800
+function savedSearchLines(items) {
+  return items.map((it, i) => `${i + 1}. ${it.recipeName}${it.glassType ? ` (${it.glassType})` : ''} — ${(it.recipe || []).map(x => `${x.amount || ''} ${x.ingredient || ''}`.trim()).join('; ')}`).join('\n')
+}
+// Calibrated on real lists (S36): input ≈ 420 + ~102 tokens per recipe
+// (38 favorites → 4,291; 132 On Deck → 13,915); output ≈ 550–620 for a full
+// answer. Measured 1.2–1.5¢ on Favorites, 3.4¢ on On Deck.
+function estimateSavedSearchCents(items) {
+  const inTok = 420 + 102 * items.length
+  return (inTok * 2 + 600 * 10) / 1e6 * 100
+}
+function formatCents(c) { return c < 1 ? `${Math.max(0.1, Math.round(c * 10) / 10)}¢` : `${Math.round(c * 10) / 10}¢` }
+async function searchSavedWithClaude(items, query, { signal } = {}) {
+  const schema = { type: 'object', properties: { matches: { type: 'array', items: { type: 'object', properties: { n: { type: 'integer' }, why: { type: 'string' } }, required: ['n', 'why'], additionalProperties: false } } }, required: ['matches'], additionalProperties: false }
+  const prompt = `These are the cocktail recipes someone has saved, numbered:
+
+${savedSearchLines(items)}
+
+They're looking for: "${query}"
+
+Return every recipe that genuinely fits, best fit first, at most 15. Judge from what's in each drink and how it's built, not only its name: "something like a Martini" means a stirred drink of a spirit with an aromatized or fortified wine, so a Vesper counts and a Manhattan or a sour doesn't. If nothing fits, return an empty list. Don't stretch to fill it.
+"why": at most 12 words, naming what in THIS recipe makes it fit.`
+  const t0 = performance.now()
+  const r = await callClaudeStream({ model: MODEL, max_tokens: SAVED_SEARCH_MAX_TOKENS, messages: [{ role: 'user', content: prompt }], output_config: { format: { type: 'json_schema', schema } } }, { signal, label: 'saved-search' })
+  const data = extractJSON(r.text)
+  const seen = new Set()
+  const matches = (data.matches || []).filter(m => Number.isInteger(m.n) && m.n >= 1 && m.n <= items.length && !seen.has(m.n) && seen.add(m.n)).map(m => ({ item: items[m.n - 1], why: m.why }))
+  const cents = ((r.inputTokens || 0) * 2 + (r.outputTokens || 0) * 10) / 1e6 * 100
+  if (DIAG_ON) console.log(`[DIAG:saved-search] items=${items.length} in=${r.inputTokens} out=${r.outputTokens} matches=${matches.length} estimate=${estimateSavedSearchCents(items).toFixed(2)}c actual=${cents.toFixed(2)}c`)
+  return { matches, cents, inTok: r.inputTokens, outTok: r.outputTokens, seconds: Math.round((performance.now() - t0) / 100) / 10 }
+}
+
 const SOURCE_OPTIONS = ['All', 'Recipe Screenshot', 'Bar Menu', 'Cocktail Name', 'Exploration']
 
 // S36: the Saved list's instant find box. No model call: every typed word
@@ -5711,6 +5755,25 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
   const [sourceFilter, setSourceFilter] = useState('All')
   const [ingredientFilter, setIngredientFilter] = useState(null)
   const [findText, setFindText] = useState('')
+  // The Claude search's state. Its results replace the list until cleared;
+  // it never runs on its own, only from its button.
+  const [ask, setAsk] = useState(null) // { query, loading, error, matches, cents, seconds }
+  const askAbortRef = useRef(null)
+  const clearAsk = () => { askAbortRef.current?.abort(); setAsk(null) }
+  const runAsk = async () => {
+    const query = findText.trim()
+    if (!query) return
+    askAbortRef.current?.abort()
+    const ctrl = new AbortController(); askAbortRef.current = ctrl
+    setAsk({ query, loading: true })
+    try {
+      const res = await searchSavedWithClaude(currentList, query, { signal: ctrl.signal })
+      if (!ctrl.signal.aborted) setAsk({ query, loading: false, ...res })
+    } catch (err) {
+      if (err.code === 'aborted') return
+      setAsk({ query, loading: false, error: err.message || 'That search didn’t come back.' })
+    }
+  }
 
   const SUB_TABS = [
     { id: 'ondeck',   label: 'On Deck',   count: toMake.length,    color: C.blue },
@@ -5776,7 +5839,7 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
         {SUB_TABS.map(({ id, label, count, color }) => {
           const active = savedSubTab === id
           return (
-            <button key={id} onClick={() => { setSavedSubTab(id); setSourceFilter('All'); setIngredientFilter(null); setFindText('') }}
+            <button key={id} onClick={() => { setSavedSubTab(id); setSourceFilter('All'); setIngredientFilter(null); setFindText(''); clearAsk() }}
               style={{ flex: 1, background: 'none', border: 'none', borderBottom: active ? `2px solid ${color}` : '2px solid transparent', color: active ? color : C.textMuted, fontSize: 13, fontWeight: active ? 600 : 400, padding: '10px 4px', cursor: 'pointer', marginBottom: -1, transition: 'color 0.15s', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}>
               {label}
               <span style={{ fontSize: 10, fontWeight: 700, background: color + '33', color, borderRadius: 10, padding: '1px 5px' }}>
@@ -5792,7 +5855,24 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
         <input type="search" value={findText} onChange={e => setFindText(e.target.value)}
           placeholder="Find by name or ingredient…" aria-label="Find by name or ingredient"
           style={{ width: '100%', boxSizing: 'border-box', background: C.surface, border: `1px solid ${C.border}`, borderRadius: 8, color: C.text, fontSize: 14, padding: '9px 12px' }} />
-        {findText.trim() && <div style={{ fontSize: 11, color: C.textFaint, marginTop: 4 }}>{filteredList.length} of {currentList.length}</div>}
+        {findText.trim() && !ask && <div style={{ fontSize: 11, color: C.textFaint, marginTop: 4 }}>{filteredList.length} of {currentList.length} by name or ingredient</div>}
+        {/* The Claude search looks different on purpose: its own violet
+            button, its cost and wait stated before you tap, and never fired
+            by typing or Enter. The find box above stays instant and free. */}
+        {findText.trim() && !ask && currentList.length > 0 && (
+          <button onClick={runAsk}
+            style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', marginTop: 8, background: C.violet + '14', border: `1px dashed ${C.violet}66`, borderRadius: 8, color: C.violet, fontSize: 13, fontWeight: 600, padding: '8px 12px', cursor: 'pointer', textAlign: 'left' }}>
+            <span>✦ Ask Claude for drinks like “{findText.trim()}”</span>
+            <span style={{ marginLeft: 'auto', fontSize: 11, fontWeight: 400, color: C.textFaint, whiteSpace: 'nowrap' }}>a few seconds · about {formatCents(estimateSavedSearchCents(currentList))}</span>
+          </button>
+        )}
+        {ask && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, fontSize: 12, color: C.violet }}>
+            <span style={{ fontWeight: 700 }}>✦ {ask.loading ? `Asking Claude about “${ask.query}”…` : ask.error ? 'Claude’s search failed' : `Claude’s picks for “${ask.query}”: ${ask.matches.length} of ${currentList.length}`}</span>
+            {!ask.loading && !ask.error && <span style={{ color: C.textFaint }}>{ask.seconds}s · {formatCents(ask.cents)}</span>}
+            <button onClick={clearAsk} style={{ marginLeft: 'auto', background: 'none', border: 'none', color: C.textMuted, fontSize: 12, cursor: 'pointer', padding: 0 }}>{ask.loading ? 'Cancel' : 'Back to the list'}</button>
+          </div>
+        )}
       </div>
 
       {/* Source filter */}
@@ -5823,7 +5903,23 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
         </div>
       )}
 
-      {filteredList.length === 0 ? (
+      {ask ? (
+        ask.loading ? null
+        : ask.error ? <p style={{ color: C.textMuted, fontSize: 14 }}>{ask.error} <button onClick={runAsk} style={{ background: 'none', border: 'none', color: C.violet, fontSize: 14, cursor: 'pointer', padding: 0 }}>Try again</button></p>
+        : ask.matches.length === 0 ? <p style={{ color: C.textMuted, fontSize: 14 }}>Claude found nothing in {savedSubTab === 'ondeck' ? 'On Deck' : 'Favorites'} that fits “{ask.query}”.</p>
+        : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {ask.matches.map(({ item, why }) => (
+              <div key={item.id}>
+                <div style={{ fontSize: 12, color: C.violet, marginBottom: 4 }}>✦ {why}</div>
+                {savedSubTab === 'favorites'
+                  ? <FavoriteCard fav={item} onRemove={onRemoveFavorite} onView={onViewFavorite} onUpdateNote={onUpdateNote} onUpdateName={onUpdateFavoriteName} />
+                  : <ToMakeCard item={item} onRemove={onRemoveToMake} onView={onViewToMake} onUpdateName={onUpdateToMakeName} />}
+              </div>
+            ))}
+          </div>
+        )
+      ) : filteredList.length === 0 ? (
         <p style={{ color: C.textMuted, fontSize: 14 }}>{emptyMsg}</p>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
