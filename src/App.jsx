@@ -5875,8 +5875,11 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
         )}
       </div>
 
-      {/* Source filter */}
-      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+      {/* Source filter — On Deck only (S36). On Favorites it split 38 rows by
+          how they were entered (screenshot 17, manual 10, exploration 9,
+          name 2), which says nothing about what a drink is; its exploration
+          chips were always empty there. The find box covers it. */}
+      {savedSubTab === 'ondeck' && <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
         {SOURCE_OPTIONS.map(opt => {
           const active = sourceFilter === opt
           return (
@@ -5886,7 +5889,7 @@ function SavedScreen({ savedSubTab, setSavedSubTab, toMake, favorites, onRemoveT
             </button>
           )
         })}
-      </div>
+      </div>}
 
       {/* Primary ingredient pills */}
       {sourceFilter === 'Exploration' && uniqueIngredients.length > 0 && (
